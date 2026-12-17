@@ -1,130 +1,123 @@
 # alloy
 
-Runs Python jobs on a cluster of your own machines. Each job is a file that
-defines `run(inputs: list[str]) -> bytes`: input file paths in, output bytes out.
+alloy turns the computers you already have into a small cluster. You write a
+Python function, and alloy runs it many times at once, spread across your
+Windows, Linux and macOS machines.
 
-> **Early stage.** Jobs run with no sandbox: they can read and change the files
-> of the machines that run them. Use only machines that you own.
+It suits work that splits into independent pieces: simulations, rendering,
+parameter searches, batch processing.
 
-## Try it on one machine
+- **You set the limits.** Each machine offers only the CPU, memory and disk you choose.
+- **Machines can come and go.** If one drops out, another picks up its jobs.
+- **Packages install themselves.** Machines that allow it set up what a job needs.
 
-Requires Docker, Rust, Python 3.10+ and [uv](https://docs.astral.sh/uv).
+> [!WARNING]
+> alloy is young, and jobs are not sandboxed. A job can read and change files on
+> the machine that runs it, so only use computers you own.
 
-```bash
-cargo build --release
-./target/release/alloy-setup localhost
-docker compose up -d
-uv venv && uv pip install ./crates/alloy-python
+## What it looks like
+
+Put the work in a file with a function called `run`. It gets the paths of its
+input files and returns bytes:
+
+```python
+# primes.py
+def run(inputs):
+    start = int(open(inputs[0]).read())
+    numbers = range(max(start, 2), start + 10_000)
+    primes = [n for n in numbers if all(n % d for d in range(2, int(n**0.5) + 1))]
+    return str(len(primes)).encode()
 ```
 
-`alloy-setup` created the folder `cluster`. Choose what this machine gives in
-`cluster/worker/node-config.toml`, and set `enabled = true` and
-`allow_install = true` there. Then start the worker:
-
-```bash
-./target/release/alloy-worker cluster/worker/node-config.toml
-```
-
-In another terminal, run a demo:
-
-```bash
-.venv/bin/python examples/life/demo.py --cluster
-```
-
-Without `--cluster`, it uses only the cores of this machine, for comparison.
-
-## Use more machines
-
-1. On the main machine, run `alloy-setup` with the name or IP address that the
-   others use to reach it. If you already have a folder `cluster`, delete it
-   first. All machines will need the new files.
-
-   ```bash
-   ./target/release/alloy-setup 192.168.0.10
-   ```
-
-2. Open the server to the network. Connections are encrypted and need a key.
-
-   ```bash
-   ALLOY_BIND=0.0.0.0 docker compose up -d --force-recreate
-   ```
-
-3. Copy the folder `cluster/worker` to each machine over a safe channel, edit its
-   `node-config.toml`, and start `alloy-worker` there.
-
-The machines that only run jobs do not need Rust. Download the worker from the
-[latest release](https://github.com/SamuelTM/alloy/releases/latest). To update it,
-stop the worker, replace the program and start it again. The other files stay.
-
-```powershell
-# Windows
-curl.exe -fLo alloy-worker.exe https://github.com/SamuelTM/alloy/releases/latest/download/alloy-worker-windows-x86_64.exe
-```
-
-```bash
-# Linux
-curl -fLo alloy-worker https://github.com/SamuelTM/alloy/releases/latest/download/alloy-worker-linux-x86_64
-chmod +x alloy-worker
-```
-
-On Linux, the worker can also run in a container, which keeps jobs away from the
-files of the machine:
-
-```bash
-docker build -t alloy-worker .
-docker run -d --name alloy-worker -v "$PWD/cluster/worker:/alloy" alloy-worker
-```
-
-Keep `cluster/master` on the main machine. Whoever has it can run code on every
-worker. Workers share one key, which cannot send jobs.
-
-## Write a job
+Then send it to the cluster, once per input:
 
 ```python
 import alloy
 
 cluster = alloy.connect("cluster/master")
-for output in cluster.map("job.py", [b"first", b"second"], threads=1, ram_mb=512):
-    print(output)
+inputs = [str(start).encode() for start in range(0, 1_000_000, 10_000)]
+results = cluster.map("primes.py", inputs, threads=1, ram_mb=100)
+print(sum(int(result) for result in results), "primes below one million")
 ```
 
-Each job declares what it needs, and only goes to machines with that much to
-spare. A job that uses more memory than it declared is stopped. Threads and disk
-are trusted: the worker reserves them, but does not measure them.
+Results arrive in the same order as the inputs.
 
-### Packages
+## Try it on one computer
 
-Pass `env="pyproject.toml"` to use the packages of a [uv](https://docs.astral.sh/uv)
-project. Machines with `allow_install = true` install the exact versions of its
-`uv.lock` in an isolated environment, once, without touching their own Python.
-Isolated means separate packages. It is not a sandbox.
+You need Docker, Rust, Python 3.10 or newer, and [uv](https://docs.astral.sh/uv).
+
+1. Build alloy, create the keys and start the server:
+
+   ```bash
+   cargo build --release
+   ./target/release/alloy-setup localhost
+   docker compose up -d
+   uv venv && uv pip install ./crates/alloy-python
+   ```
+
+2. Open `cluster/worker/node-config.toml`. Set `enabled` and `allow_install` to
+   `true`, and adjust the limits if you like.
+
+3. Start the worker and leave it running:
+
+   ```bash
+   ./target/release/alloy-worker cluster/worker/node-config.toml
+   ```
+
+4. In another terminal, run a demo:
+
+   ```bash
+   .venv/bin/python examples/life/demo.py --cluster
+   .venv/bin/python examples/mandelbrot/demo.py
+   ```
+
+   The first one looks for the liveliest of 100 Game of Life worlds. The second
+   draws a fractal, and installs numpy on the worker by itself.
+
+## Add more computers
+
+**On the main computer**, create new keys with an address the others can reach,
+and open the server to your network:
 
 ```bash
-.venv/bin/python examples/mandelbrot/demo.py
+rm -r cluster
+./target/release/alloy-setup 192.168.0.10
+ALLOY_BIND=0.0.0.0 docker compose up -d --force-recreate
 ```
 
-### Long batches
+**On each of the others:**
 
-If your script may stop halfway, pass `resume=True` and run it again: jobs that
-already finished return their saved output. Outputs are kept for a week. Use it
-only when equal inputs give equally good outputs.
+1. Copy the folder `cluster/worker` there. It holds a key, so avoid email and chat.
+2. Put the worker from the [latest release](https://github.com/SamuelTM/alloy/releases/latest)
+   in that folder. On Linux, make it executable with `chmod +x`.
+3. Install Python, and uv if you want jobs to bring their own packages.
+4. Edit `node-config.toml`, then start the worker with that file, as above.
 
-### When a machine cannot run a job
+To update a machine later, stop the worker, replace the program and start it
+again. Your settings and keys stay.
 
-If a machine cannot run a job, the job goes to another one. If none can, the job
-waits and alloy says why.
+Connections are encrypted. The key in `cluster/worker` can only run jobs, while
+the one in `cluster/master` can send code to every machine. Keep that one to
+yourself.
 
-## Test
+## Good to know
 
-```bash
-./check.sh
-```
+**Say what each job needs.** `threads`, `ram_mb` and `disk_mb` decide which
+machines can take it. A job that goes over its memory is stopped. Threads and disk
+are only reserved, so be honest about them.
 
-## Release
+**Use packages.** Pass `env="pyproject.toml"` from a uv project that has a
+`uv.lock`. Each machine installs those exact versions once, away from its own Python.
 
-Change `version` in `crates/alloy-core/Cargo.toml`, commit, and push a tag with the
-same number. GitHub builds the programs for Windows, Linux and macOS.
+**Survive a crash.** With `resume=True`, finished results are kept for a week. Run
+the same script again and it continues from where it stopped.
 
-```bash
-git tag v0.2.0 && git push origin main v0.2.0
-```
+**When things go wrong.** A job that fails or loses its machine is tried up to three
+times. If no machine can take it, it waits, and alloy tells you why.
+
+## Working on alloy
+
+`./check.sh` runs every check and needs Docker and uv.
+
+To publish a version, update the version numbers, commit, and push a tag such as
+`v0.2.0`. GitHub builds the programs and adds them to the release.
