@@ -8,14 +8,39 @@ import pytest
 WORKER = Path(__file__).parent.parent / "target/debug/alloy-worker"
 
 
+CONFIG = """
+[node]
+name = "{name}"
+nats_url = "nats://127.0.0.1:4222"
+
+[limits.cpu]
+max_threads = {threads}
+
+[limits.ram]
+max_mb = {ram_mb}
+
+[limits.storage]
+max_mb = 1000
+
+[engines.native]
+enabled = true
+python = '{python}'
+"""
+
+
 @pytest.fixture
-def start_worker():
+def start_worker(tmp_path):
     """Starts workers that are killed at the end of the test."""
     processes = []
 
-    def start() -> subprocess.Popen:
-        command = [WORKER, "nats://127.0.0.1:4222", sys.executable]
-        processes.append(subprocess.Popen(command))
+    def start(threads=1, ram_mb=1000) -> subprocess.Popen:
+        name = f"worker-{len(processes)}"
+        path = tmp_path / name / "node-config.toml"
+        path.parent.mkdir()
+        path.write_text(
+            CONFIG.format(name=name, threads=threads, ram_mb=ram_mb, python=sys.executable)
+        )
+        processes.append(subprocess.Popen([WORKER, path]))
         return processes[-1]
 
     yield start

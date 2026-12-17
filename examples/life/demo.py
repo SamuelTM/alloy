@@ -29,7 +29,7 @@ def run_local(jobs: list[bytes]) -> Iterator[bytes]:
 def run_cluster(jobs: list[bytes]) -> Iterator[bytes]:
     import alloy
 
-    return alloy.connect().map(Path(__file__).with_name("life.py"), jobs)
+    return alloy.connect().map(Path(__file__).with_name("life.py"), jobs, ram_mb=100)
 
 
 def main() -> None:

@@ -3,7 +3,7 @@
 Runs Python jobs on a cluster of your own machines. Each job is a file that
 defines `run(inputs: list[str]) -> bytes`: input file paths in, output bytes out.
 
-> **Early stage.** Workers run one job at a time with no sandbox and no
+> **Early stage.** Jobs run with no sandbox, and the cluster has no
 > authentication. NATS listens on localhost only. Do not expose it to a network.
 
 ## Try it
@@ -16,10 +16,11 @@ cargo build --release
 uv venv && uv pip install ./crates/alloy-python
 ```
 
-Start one or more workers, each in its own terminal:
+Choose what this machine gives to the cluster, then start the worker:
 
 ```bash
-./target/release/alloy-worker
+cp node-config.example.toml node-config.toml
+./target/release/alloy-worker node-config.toml
 ```
 
 Run the Game of Life demo on them:
@@ -29,6 +30,20 @@ Run the Game of Life demo on them:
 ```
 
 Without `--cluster`, the demo uses only the cores of this machine.
+
+## Write a job
+
+```python
+import alloy
+
+cluster = alloy.connect()
+for output in cluster.map("job.py", [b"first", b"second"], threads=1, ram_mb=512):
+    print(output)
+```
+
+Each job declares what it needs, and only goes to machines with that much to
+spare. A job that uses more memory than it declared is stopped. Threads and disk
+are trusted: the worker reserves them, but does not measure them.
 
 ## Test
 

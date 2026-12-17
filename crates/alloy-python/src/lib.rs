@@ -6,6 +6,7 @@ use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use alloy_core::JobOptions;
+use alloy_core::protocol::Resources;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
@@ -38,18 +39,32 @@ impl Cluster {
     /// Runs the Python file `module` once per input, on any worker.
     ///
     /// Returns an iterator over the outputs, in the same order as the inputs.
+    /// `threads`, `ram_mb` and `disk_mb` are what each job needs. It only goes to
+    /// nodes with that much to spare, and fails if it uses more memory.
     /// A job that fails, takes longer than `timeout_s` or loses its worker for
     /// `lease_s` is tried again, up to 3 times in total.
-    #[pyo3(signature = (module, inputs, *, timeout_s = 3600.0, lease_s = 30.0))]
+    #[pyo3(signature = (module, inputs, *, threads = 1, ram_mb = 512, disk_mb = 100, timeout_s = 3600.0, lease_s = 30.0))]
+    #[allow(clippy::too_many_arguments)]
     fn map(
         &self,
         py: Python<'_>,
         module: PathBuf,
         inputs: Vec<Vec<u8>>,
+        threads: u32,
+        ram_mb: u64,
+        disk_mb: u64,
         timeout_s: f64,
         lease_s: f64,
     ) -> PyResult<Batch> {
+        if threads == 0 {
+            return Err(PyValueError::new_err("threads must be at least 1"));
+        }
         let options = JobOptions {
+            resources: Resources {
+                threads,
+                ram_mb,
+                disk_mb,
+            },
             timeout: seconds("timeout_s", timeout_s)?,
             lease: seconds("lease_s", lease_s)?,
         };

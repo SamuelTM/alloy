@@ -10,13 +10,51 @@ use async_nats::jetstream::{self, object_store};
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncReadExt;
 
-/// A worker asks for a job here. The reply is an `Option<JobRequest>`.
+/// A worker publishes a `WorkRequest` here. The reply is an `Option<JobRequest>`.
 pub const WORK_SUBJECT: &str = "alloy.work";
 /// A worker publishes a `JobResponse` here.
 pub const RESULT_SUBJECT: &str = "alloy.results";
 
 /// A worker publishes a `Heartbeat` here while it works on a job.
 pub const HEARTBEAT_SUBJECT: &str = "alloy.heartbeat";
+
+/// What a job needs, or what a node gives.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Resources {
+    pub threads: u32,
+    pub ram_mb: u64,
+    pub disk_mb: u64,
+}
+
+impl Resources {
+    pub fn fits(&self, offer: &Resources) -> bool {
+        self.threads <= offer.threads
+            && self.ram_mb <= offer.ram_mb
+            && self.disk_mb <= offer.disk_mb
+    }
+
+    pub fn plus(&self, other: &Resources) -> Resources {
+        Resources {
+            threads: self.threads + other.threads,
+            ram_mb: self.ram_mb + other.ram_mb,
+            disk_mb: self.disk_mb + other.disk_mb,
+        }
+    }
+
+    pub fn minus(&self, used: &Resources) -> Resources {
+        Resources {
+            threads: self.threads.saturating_sub(used.threads),
+            ram_mb: self.ram_mb.saturating_sub(used.ram_mb),
+            disk_mb: self.disk_mb.saturating_sub(used.disk_mb),
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct WorkRequest {
+    /// What the worker can give right now.
+    pub free: Resources,
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct JobRequest {
@@ -27,6 +65,8 @@ pub struct JobRequest {
     pub module: String,
     /// Objects given to `run`, in order.
     pub inputs: Vec<String>,
+    /// What the job needs. The worker stops a job that uses more memory.
+    pub resources: Resources,
     /// Maximum execution time.
     pub timeout_ms: u64,
     /// The job goes to another worker after this long without a heartbeat.
@@ -59,6 +99,8 @@ pub enum Outcome {
 pub enum FailReason {
     Exception,
     Timeout,
+    /// The job used more than it declared. It would do so on any node.
+    ResourceLimitExceeded,
 }
 
 pub async fn open_store(client: &async_nats::Client) -> Result<object_store::ObjectStore> {

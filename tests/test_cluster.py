@@ -1,6 +1,7 @@
 """Needs NATS running and the worker built. See the README."""
 
 import os
+import subprocess
 import time
 
 import pytest
@@ -109,3 +110,55 @@ def test_long_job_keeps_its_lease(start_worker, cluster, module):
     start = time.monotonic()
     assert list(cluster.map(module(source), [b""], lease_s=1)) == [b"done"]
     assert time.monotonic() - start < 7
+
+
+def test_one_worker_runs_jobs_at_the_same_time_up_to_its_limits(
+    start_worker, cluster, module
+):
+    start_worker(threads=3, ram_mb=1000)
+    source = """
+import time
+def run(inputs):
+    start = time.time()
+    time.sleep(1)
+    return f"{start} {time.time()}".encode()
+"""
+
+    def most_at_once(**resources) -> int:
+        outputs = cluster.map(module(source), [b""] * 4, **resources)
+        spans = [tuple(map(float, output.split())) for output in outputs]
+        return max(sum(a <= start < b for a, b in spans) for start, _ in spans)
+
+    assert most_at_once(ram_mb=100) == 3
+    assert most_at_once(threads=2, ram_mb=100) == 1
+    assert most_at_once(ram_mb=500) == 2
+
+
+def test_job_goes_to_the_node_where_it_fits(start_worker, cluster, module):
+    start_worker(ram_mb=200)
+    big = start_worker(ram_mb=1000)
+    source = "import os\ndef run(inputs): return str(os.getppid()).encode()\n"
+    outputs = cluster.map(module(source), [b""] * 5, ram_mb=600)
+    assert set(outputs) == {str(big.pid).encode()}
+
+
+def test_job_cannot_use_more_memory_than_declared(start_worker, cluster, module):
+    start_worker()
+    # The memory belongs to a child process, which counts too.
+    source = """
+import subprocess, sys
+def run(inputs):
+    code = "import time; data = b'x' * 400_000_000; time.sleep(60)"
+    subprocess.run([sys.executable, "-c", code])
+    return b""
+"""
+    with pytest.raises(RuntimeError, match="declared 200 MB"):
+        next(cluster.map(module(source), [b""], ram_mb=200))
+
+
+def test_two_workers_cannot_share_a_folder(start_worker):
+    first = start_worker()
+    config = first.args[1]
+    wait_until((config.parent / "alloy-data/jobs").exists)
+    second = subprocess.run([first.args[0], config], capture_output=True, text=True)
+    assert "another worker is using" in second.stderr

@@ -12,8 +12,8 @@ use tokio::task::JoinSet;
 use uuid::Uuid;
 
 use crate::protocol::{
-    HEARTBEAT_SUBJECT, Heartbeat, JobRequest, JobResponse, RESULT_SUBJECT, WORK_SUBJECT, get,
-    open_store, put,
+    HEARTBEAT_SUBJECT, Heartbeat, JobRequest, JobResponse, RESULT_SUBJECT, WORK_SUBJECT,
+    WorkRequest, get, open_store, put,
 };
 use crate::queue::{Finished, Job, JobOptions, Output, Queue};
 
@@ -73,6 +73,7 @@ impl Cluster {
                 attempt: 0,
                 module: module_name.clone(),
                 inputs: vec![input_name],
+                resources: options.resources,
                 timeout_ms: options.timeout.as_millis() as u64,
                 lease_ms: options.lease.as_millis() as u64,
             };
@@ -115,7 +116,10 @@ impl Batch {
 async fn hand_out_jobs(mut requests: Subscriber, client: Client, queue: Arc<Mutex<Queue>>) {
     while let Some(message) = requests.next().await {
         let Some(reply) = message.reply else { continue };
-        let request = queue.lock().unwrap().take(Instant::now());
+        let Some(work) = parse::<WorkRequest>(&message.payload) else {
+            continue;
+        };
+        let request = queue.lock().unwrap().take(&work.free, Instant::now());
         let body = serde_json::to_vec(&request).expect("job requests are valid JSON");
         if let Err(error) = client.publish(reply, body.into()).await {
             eprintln!("alloy: could not hand out a job: {error}");

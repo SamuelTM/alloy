@@ -5,12 +5,24 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
-use alloy_core::protocol::FailReason;
+use alloy_core::protocol::{FailReason, JobRequest};
 use anyhow::{Context, Result};
 use tokio::process::{Child, Command};
 
+use crate::config::Priority;
+use crate::monitor::Monitor;
+
 /// Keeps error messages well below the NATS message limit.
 const MAX_ERROR_CHARS: usize = 8_000;
+
+/// Common numeric libraries read their thread count from these.
+const THREAD_VARIABLES: [&str; 5] = [
+    "OMP_NUM_THREADS",
+    "OPENBLAS_NUM_THREADS",
+    "MKL_NUM_THREADS",
+    "VECLIB_MAXIMUM_THREADS",
+    "NUMEXPR_NUM_THREADS",
+];
 
 /// Runs inside the job folder, so `job_module` is the file sent by the user.
 ///
@@ -46,7 +58,9 @@ pub async fn run(
     python: &Path,
     folder: &Path,
     inputs: &[PathBuf],
-    timeout: Duration,
+    job: &JobRequest,
+    priority: Priority,
+    monitor: Monitor,
 ) -> Result<Result<(), Failure>> {
     let log_path = folder.join("log");
     let log = File::create(&log_path)?;
@@ -58,9 +72,13 @@ pub async fn run(
         .stdin(Stdio::piped())
         .stdout(log.try_clone()?)
         .stderr(log)
+        .envs(THREAD_VARIABLES.map(|name| (name, job.resources.threads.to_string())))
         .kill_on_drop(true);
     #[cfg(unix)]
     command.process_group(0);
+    if priority == Priority::Low {
+        lower_priority(&mut command);
+    }
 
     let mut child = command
         .spawn()
@@ -68,8 +86,17 @@ pub async fn run(
     // `wait` would close it, and the runner takes that as the worker dying.
     let _stdin = child.stdin.take();
 
+    let pid = child.id().context("the job has no process id")?;
+    let timeout = Duration::from_millis(job.timeout_ms);
     let status = tokio::select! {
         status = child.wait() => status?,
+        used = monitor.exceeds(pid, job.resources.ram_mb) => {
+            kill(&mut child).await?;
+            return Ok(Err(Failure {
+                reason: FailReason::ResourceLimitExceeded,
+                error: format!("used {used} MB of RAM, but declared {} MB", job.resources.ram_mb),
+            }));
+        }
         _ = tokio::time::sleep(timeout) => {
             kill(&mut child).await?;
             return Ok(Err(Failure {
@@ -87,6 +114,23 @@ pub async fn run(
         reason: FailReason::Exception,
         error: format!("{status}\n{}", last_chars(log.trim(), MAX_ERROR_CHARS)),
     }))
+}
+
+fn lower_priority(command: &mut Command) {
+    #[cfg(unix)]
+    // SAFETY: the closure only makes a system call, which is allowed after a fork.
+    unsafe {
+        command.pre_exec(|| {
+            // Failing only means that the job runs with normal priority.
+            libc::setpriority(libc::PRIO_PROCESS, 0, 19);
+            Ok(())
+        });
+    }
+    #[cfg(windows)]
+    {
+        const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x4000;
+        command.creation_flags(BELOW_NORMAL_PRIORITY_CLASS);
+    }
 }
 
 /// Kills the process and, on Unix, everything it started.

@@ -5,13 +5,14 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc;
 
-use crate::protocol::{Heartbeat, JobRequest, JobResponse, Outcome};
+use crate::protocol::{FailReason, Heartbeat, JobRequest, JobResponse, Outcome, Resources};
 
 /// How many times a job may fail or lose its worker before giving up.
 const MAX_ATTEMPTS: u32 = 3;
 
 #[derive(Clone, Debug)]
 pub struct JobOptions {
+    pub resources: Resources,
     pub timeout: Duration,
     pub lease: Duration,
 }
@@ -53,7 +54,7 @@ pub type Finished = (Job, Result<String, String>);
 #[derive(Default)]
 pub struct Queue {
     jobs: HashMap<String, Job>,
-    /// May still list finished jobs. `take` skips them.
+    /// May still list finished jobs. `take` removes them.
     pending: VecDeque<String>,
 }
 
@@ -63,22 +64,27 @@ impl Queue {
         self.jobs.insert(job.request.job_id.clone(), job);
     }
 
-    /// Picks the next job and starts its lease.
-    pub fn take(&mut self, now: Instant) -> Option<JobRequest> {
-        while let Some(id) = self.pending.pop_front() {
-            let Some(job) = self.jobs.get_mut(&id) else {
-                continue;
-            };
-            // Nobody is reading this batch anymore.
-            if job.sender.is_closed() {
-                self.jobs.remove(&id);
-                continue;
+    /// Picks the first job that fits in `free` and starts its lease.
+    // shortcut: small jobs can keep a big one waiting forever,
+    // reserve nodes for big jobs if that happens in practice.
+    pub fn take(&mut self, free: &Resources, now: Instant) -> Option<JobRequest> {
+        // Forget finished jobs, and batches that nobody is reading anymore.
+        self.pending.retain(|id| match self.jobs.get(id) {
+            Some(job) if job.sender.is_closed() => {
+                self.jobs.remove(id);
+                false
             }
-            job.request.attempt += 1;
-            job.deadline = Some(job.lease_end(now));
-            return Some(job.request.clone());
-        }
-        None
+            job => job.is_some(),
+        });
+        let position = self
+            .pending
+            .iter()
+            .position(|id| self.jobs[id].request.resources.fits(free))?;
+        let id = self.pending.remove(position)?;
+        let job = self.jobs.get_mut(&id)?;
+        job.request.attempt += 1;
+        job.deadline = Some(job.lease_end(now));
+        Some(job.request.clone())
     }
 
     pub fn renew(&mut self, heartbeat: &Heartbeat, now: Instant) {
@@ -104,7 +110,12 @@ impl Queue {
                 if job.request.attempt != response.attempt || job.deadline.is_none() {
                     return None;
                 }
-                self.fail(&response.job_id, format!("{reason:?}: {error}"))
+                let error = format!("{reason:?}: {error}");
+                if reason == FailReason::ResourceLimitExceeded {
+                    let job = self.jobs.remove(&response.job_id)?;
+                    return Some((job, Err(format!("failed: {error}"))));
+                }
+                self.fail(&response.job_id, error)
             }
         }
     }
@@ -139,9 +150,13 @@ impl Queue {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::FailReason;
 
     const LEASE: Duration = Duration::from_secs(30);
+    const NEEDED: Resources = Resources {
+        threads: 1,
+        ram_mb: 100,
+        disk_mb: 100,
+    };
 
     fn queue_with_job() -> (Queue, mpsc::UnboundedReceiver<(usize, Output)>) {
         let (sender, receiver) = mpsc::unbounded_channel();
@@ -150,6 +165,7 @@ mod tests {
             attempt: 0,
             module: String::new(),
             inputs: vec![],
+            resources: NEEDED,
             timeout_ms: 0,
             lease_ms: LEASE.as_millis() as u64,
         };
@@ -181,11 +197,11 @@ mod tests {
     fn lost_job_goes_to_another_worker_and_finishes_once() {
         let (mut queue, _receiver) = queue_with_job();
         let start = Instant::now();
-        assert_eq!(queue.take(start).unwrap().attempt, 1);
-        assert!(queue.take(start).is_none());
+        assert_eq!(queue.take(&NEEDED, start).unwrap().attempt, 1);
+        assert!(queue.take(&NEEDED, start).is_none());
 
         assert!(queue.expire(start + LEASE).is_empty());
-        assert_eq!(queue.take(start + LEASE).unwrap().attempt, 2);
+        assert_eq!(queue.take(&NEEDED, start + LEASE).unwrap().attempt, 2);
 
         // The first worker was only slow. Its result counts, the second does not.
         assert!(queue.finish(response(1, success())).is_some());
@@ -193,17 +209,41 @@ mod tests {
     }
 
     #[test]
+    fn job_waits_for_a_node_where_everything_fits() {
+        let (mut queue, _receiver) = queue_with_job();
+        let now = Instant::now();
+        let little_ram = Resources {
+            threads: 8,
+            ram_mb: 99,
+            disk_mb: 9999,
+        };
+        assert!(queue.take(&little_ram, now).is_none());
+        assert!(queue.take(&NEEDED, now).is_some());
+    }
+
+    #[test]
+    fn exceeding_the_declared_resources_is_final() {
+        let (mut queue, _receiver) = queue_with_job();
+        queue.take(&NEEDED, Instant::now());
+        let outcome = Outcome::Failed {
+            reason: FailReason::ResourceLimitExceeded,
+            error: String::new(),
+        };
+        assert!(queue.finish(response(1, outcome)).is_some());
+    }
+
+    #[test]
     fn heartbeat_keeps_the_job() {
         let (mut queue, _receiver) = queue_with_job();
         let start = Instant::now();
-        queue.take(start);
+        queue.take(&NEEDED, start);
         let heartbeat = Heartbeat {
             job_id: "a".into(),
             attempt: 1,
         };
         queue.renew(&heartbeat, start + LEASE / 2);
         queue.expire(start + LEASE);
-        assert!(queue.take(start + LEASE).is_none());
+        assert!(queue.take(&NEEDED, start + LEASE).is_none());
     }
 
     #[test]
@@ -211,10 +251,10 @@ mod tests {
         let (mut queue, _receiver) = queue_with_job();
         let now = Instant::now();
         for attempt in 1..MAX_ATTEMPTS {
-            queue.take(now);
+            queue.take(&NEEDED, now);
             assert!(queue.finish(response(attempt, failure())).is_none());
         }
-        queue.take(now);
+        queue.take(&NEEDED, now);
         // A late failure of an old attempt does not count.
         assert!(queue.finish(response(1, failure())).is_none());
         let (_, result) = queue.finish(response(MAX_ATTEMPTS, failure())).unwrap();

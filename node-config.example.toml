@@ -1,0 +1,20 @@
+# What this machine gives to the cluster. Restart the worker after a change.
+
+[node]
+name = "my-computer"
+nats_url = "nats://127.0.0.1:4222"
+# data_dir = "alloy-data"  # Where jobs run, relative to this file
+
+[limits.cpu]
+max_threads = 4   # Sum of the threads of all running jobs
+priority = "low"  # "low" gives way to your own programs, or "normal"
+
+[limits.ram]
+max_mb = 2048     # Sum of the memory of all running jobs
+
+[limits.storage]
+max_mb = 10000    # Sum of the disk space of all running jobs
+
+[engines.native]
+enabled = true    # Runs Python jobs. NO SANDBOX: only for machines you own
+# python = "python3"

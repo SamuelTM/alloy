@@ -1,0 +1,122 @@
+//! The `node-config.toml` file, where the owner sets what the machine gives.
+
+use std::path::{Path, PathBuf};
+
+use alloy_core::protocol::Resources;
+use anyhow::{Context, Result, ensure};
+use serde::Deserialize;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    pub node: Node,
+    pub limits: Limits,
+    pub engines: Engines,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Node {
+    pub name: String,
+    pub nats_url: String,
+    /// Where jobs run. A relative path starts at the folder of the config file.
+    #[serde(default = "default_data_dir")]
+    pub data_dir: PathBuf,
+}
+
+fn default_data_dir() -> PathBuf {
+    "alloy-data".into()
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Limits {
+    pub cpu: Cpu,
+    pub ram: Megabytes,
+    pub storage: Megabytes,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Cpu {
+    pub max_threads: u32,
+    #[serde(default)]
+    pub priority: Priority,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Priority {
+    #[default]
+    Low,
+    Normal,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Megabytes {
+    pub max_mb: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Engines {
+    pub native: Native,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Native {
+    pub enabled: bool,
+    /// Interpreter for jobs.
+    #[serde(default = "default_python")]
+    pub python: PathBuf,
+}
+
+fn default_python() -> PathBuf {
+    "python3".into()
+}
+
+impl Config {
+    pub fn load(path: &Path) -> Result<Self> {
+        let read = || -> Result<Self> { Ok(toml::from_str(&std::fs::read_to_string(path)?)?) };
+        let mut config = read().with_context(|| format!("could not load {}", path.display()))?;
+        ensure!(
+            config.engines.native.enabled,
+            "this worker can only run native jobs, which have no sandbox. \
+             If you trust whoever sends jobs, set enabled = true in [engines.native]"
+        );
+        ensure!(
+            config.limits.cpu.max_threads > 0,
+            "max_threads must be at least 1"
+        );
+        // Jobs run in other folders, so the path cannot stay relative.
+        let folder = std::path::absolute(path)?;
+        let folder = folder.parent().context("the config file has no folder")?;
+        config.node.data_dir = folder.join(&config.node.data_dir);
+        Ok(config)
+    }
+
+    pub fn resources(&self) -> Resources {
+        Resources {
+            threads: self.limits.cpu.max_threads,
+            ram_mb: self.limits.ram.max_mb,
+            disk_mb: self.limits.storage.max_mb,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn example_config_is_valid() {
+        let example = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../node-config.example.toml"
+        );
+        let config = Config::load(Path::new(example)).unwrap();
+        assert!(config.node.data_dir.is_absolute());
+    }
+}
