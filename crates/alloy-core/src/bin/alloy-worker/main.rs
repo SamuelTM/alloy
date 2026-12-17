@@ -4,6 +4,7 @@
 
 mod config;
 mod environments;
+mod gpu;
 mod monitor;
 mod process;
 
@@ -81,12 +82,13 @@ async fn main() -> Result<()> {
             Err(_) => tokio::time::sleep(IDLE_WAIT).await,
         }
     };
+    let monitor = Monitor::start(config.limits.gpu.max_vram_mb > 0)?;
     let worker = Worker {
         config,
         session: Uuid::new_v4().to_string(),
         client,
         stores,
-        monitor: Monitor::start()?,
+        monitor,
         jobs_dir,
         environments,
     };

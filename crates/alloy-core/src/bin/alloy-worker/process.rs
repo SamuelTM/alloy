@@ -10,6 +10,8 @@ use anyhow::{Context, Result};
 use tokio::process::{Child, Command};
 
 use crate::config::Priority;
+#[cfg(target_os = "linux")]
+use crate::gpu;
 use crate::monitor::Monitor;
 
 /// Keeps error messages well below the NATS message limit.
@@ -40,7 +42,8 @@ worker = os.dup(0)
 os.dup2(os.open(os.devnull, os.O_RDONLY), 0)
 
 def exit_with_worker():
-    os.read(worker, 1)
+    while os.read(worker, 1):
+        pass
     if hasattr(os, 'killpg'):
         os.killpg(0, 9)
     os._exit(1)
@@ -73,6 +76,15 @@ pub async fn run(
     let log_path = folder.join("log");
     let log = File::create(&log_path)?;
     let mut command = Command::new(python);
+    // NVIDIA reports other process ids to a container, so the job first finds its own.
+    #[cfg(target_os = "linux")]
+    let channel = if job.resources.vram_mb > 0 && gpu::can_identify() {
+        let (ours, theirs) = std::os::unix::net::UnixStream::pair()?;
+        command.args(["-c", include_str!("identify.py")]);
+        Some((ours, std::os::fd::OwnedFd::from(theirs)))
+    } else {
+        None
+    };
     command
         .args(["-c", RUNNER])
         .args(inputs)
@@ -82,6 +94,11 @@ pub async fn run(
         .stderr(log)
         .envs(THREAD_VARIABLES.map(|name| (name, job.resources.threads.to_string())))
         .kill_on_drop(true);
+    #[cfg(target_os = "linux")]
+    let channel = channel.map(|(ours, theirs)| {
+        command.stdin(theirs);
+        ours
+    });
     // Libraries use any GPU they find, even one that the owner did not give.
     // shortcut: Apple GPUs stay visible, since there is no variable to hide them.
     if job.resources.vram_mb == 0 {
@@ -98,16 +115,36 @@ pub async fn run(
         .with_context(|| format!("could not start {}", python.display()))?;
     // `wait` would close it, and the runner takes that as the worker dying.
     let _stdin = child.stdin.take();
+    // It has the other end of the channel, which must close if the job dies.
+    drop(command);
+
+    #[cfg(not(target_os = "linux"))]
+    let gpu_id = None;
+    #[cfg(target_os = "linux")]
+    let gpu_id = match &channel {
+        None => None,
+        Some(channel) => {
+            let channel = channel.try_clone()?;
+            let found = tokio::task::spawn_blocking(|| gpu::identify(channel)).await?;
+            if let Err(error) = &found {
+                alloy_core::log::log(format!(
+                    "{} runs without a limit of GPU memory: {error:#}",
+                    job.job_id
+                ));
+            }
+            found.ok()
+        }
+    };
 
     let pid = child.id().context("the job has no process id")?;
     let timeout = Duration::from_millis(job.timeout_ms);
     let status = tokio::select! {
         status = child.wait() => status?,
-        used = monitor.exceeds(pid, job.resources.ram_mb) => {
+        error = monitor.exceeds(pid, gpu_id, &job.resources) => {
             kill(&mut child).await?;
             return Ok(Err(Failure {
                 reason: FailReason::ResourceLimitExceeded,
-                error: format!("used {used} MB of RAM, but declared {} MB", job.resources.ram_mb),
+                error,
             }));
         }
         _ = tokio::time::sleep(timeout) => {

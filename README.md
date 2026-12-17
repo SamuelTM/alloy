@@ -103,12 +103,19 @@ yourself.
 ## Good to know
 
 **Say what each job needs.** `threads`, `ram_mb` and `disk_mb` decide which
-machines can take it. A job that goes over its memory is stopped. The rest is only
-reserved, so be honest about it.
+machines can take it. A job that goes over its memory is stopped, and so is one
+that goes over its GPU memory. The rest is only reserved, so be honest about it.
 
 **Use a GPU.** A machine gives its GPU when its settings have a `[limits.gpu]`
 section. Ask for one with `vram_mb=4000`, and alloy sends the job to a machine with
 that much GPU memory free. Other jobs do not see NVIDIA and AMD cards.
+
+The limit counts everything the job puts on the GPU, including the few hundred
+megabytes that libraries like CUDA take for themselves. On a Mac, the GPU uses the
+same memory as everything else, so the limit there is `ram_mb` plus `vram_mb`. Two
+cases are not limited yet: on Linux, a GPU without memory of its own, and in a
+Linux container, other processes that a job starts on an NVIDIA card. AMD and
+Intel cards on Linux are supported but were never tried on a real machine.
 
 **Use packages.** Pass `env="pyproject.toml"` from a uv project that has a
 `uv.lock`. Each machine installs those exact versions once, away from its own Python.
