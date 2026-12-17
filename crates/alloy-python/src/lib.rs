@@ -111,11 +111,11 @@ impl Batch {
     }
 }
 
-/// Connects to the NATS server of the cluster.
+/// Connects to a cluster, with the folder `master` that `alloy-setup` created.
 #[pyfunction]
-#[pyo3(signature = (url = "nats://127.0.0.1:4222"))]
-fn connect(py: Python<'_>, url: &str) -> PyResult<Cluster> {
-    Ok(Cluster(wait(py, alloy_core::Cluster::connect(url))??))
+#[pyo3(signature = (folder = PathBuf::from("cluster/master")))]
+fn connect(py: Python<'_>, folder: PathBuf) -> PyResult<Cluster> {
+    Ok(Cluster(wait(py, alloy_core::Cluster::connect(&folder))??))
 }
 
 #[pymodule]

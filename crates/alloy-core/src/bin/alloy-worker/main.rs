@@ -12,13 +12,13 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use alloy_core::access;
 use alloy_core::protocol::{
     HEARTBEAT_SUBJECT, Heartbeat, JobRequest, JobResponse, Outcome, RESULT_SUBJECT, Resources,
-    WORK_SUBJECT, WorkRequest, get, open_store, put,
+    Stores, WORK_SUBJECT, WorkRequest, get, put,
 };
 use anyhow::{Context, Result};
 use async_nats::Client;
-use async_nats::jetstream::object_store::ObjectStore;
 use tokio::task::JoinSet;
 use uuid::Uuid;
 
@@ -32,7 +32,7 @@ struct Worker {
     config: Config,
     session: String,
     client: Client,
-    store: ObjectStore,
+    stores: Stores,
     monitor: Monitor,
     jobs_dir: PathBuf,
     environments: Environments,
@@ -67,14 +67,20 @@ async fn main() -> Result<()> {
         config.limits.storage.max_mb,
     )?;
 
-    let client = async_nats::connect(&config.node.nats_url).await?;
-    let store = open_store(&client).await?;
+    let client = access::connect(&config.folder).await?;
     println!("{} is waiting for jobs", config.node.name);
+    // They do not exist until the first master connects.
+    let stores = loop {
+        match Stores::open(&client).await {
+            Ok(stores) => break stores,
+            Err(_) => tokio::time::sleep(IDLE_WAIT).await,
+        }
+    };
     let worker = Worker {
         config,
         session: Uuid::new_v4().to_string(),
         client,
-        store,
+        stores,
         monitor: Monitor::start()?,
         jobs_dir,
         environments,
@@ -181,19 +187,19 @@ impl Worker {
     /// Runs the job in a temporary folder and stores its output.
     async fn run_job(&self, job: &JobRequest) -> Result<Outcome> {
         let folder = tempfile::tempdir_in(&self.jobs_dir)?;
-        let module = get(&self.store, &job.module).await?;
+        let module = get(&self.stores.jobs, &job.module).await?;
         tokio::fs::write(folder.path().join("job_module.py"), module).await?;
 
         let mut inputs = Vec::new();
         for (index, name) in job.inputs.iter().enumerate() {
             let path = folder.path().join(format!("input-{index}"));
-            tokio::fs::write(&path, get(&self.store, name).await?).await?;
+            tokio::fs::write(&path, get(&self.stores.jobs, name).await?).await?;
             inputs.push(path);
         }
 
         let mut environment = None;
         if let Some(env) = &job.environment {
-            let bundle = get(&self.store, &env.object);
+            let bundle = get(&self.stores.jobs, &env.object);
             let prepared = self
                 .environments
                 .prepare(&env.hash, job.resources.disk_mb, bundle);
@@ -223,7 +229,7 @@ impl Worker {
         // Each attempt has its own name, so a slow worker cannot replace an output.
         let name = format!("{}/output-{}", job.job_id, job.attempt);
         let output = tokio::fs::read(folder.path().join("output")).await?;
-        put(&self.store, &name, &output).await?;
+        put(&self.stores.outputs, &name, &output).await?;
         Ok(Outcome::Success { output: name })
     }
 }

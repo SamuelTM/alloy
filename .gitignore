@@ -2,6 +2,5 @@
 /target/
 /.venv/
 __pycache__/
-/node-config.toml
-/alloy-data/
+/cluster/
 /mandelbrot.png

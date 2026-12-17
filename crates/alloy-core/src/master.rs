@@ -1,9 +1,9 @@
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use anyhow::{Result, anyhow};
-use async_nats::jetstream::object_store::ObjectStore;
+use anyhow::{Context, Result, anyhow};
 use async_nats::{Client, Subscriber};
 use futures_util::StreamExt;
 use serde::de::DeserializeOwned;
@@ -11,10 +11,11 @@ use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use uuid::Uuid;
 
+use crate::access;
 use crate::environment::hash;
 use crate::protocol::{
-    EnvironmentRef, HEARTBEAT_SUBJECT, Heartbeat, JobRequest, JobResponse, RESULT_SUBJECT,
-    WORK_SUBJECT, WorkRequest, get, open_store, put,
+    EnvironmentRef, HEARTBEAT_SUBJECT, Heartbeat, JobRequest, JobResponse, RESULT_SUBJECT, Stores,
+    WORK_SUBJECT, WorkRequest, get, put,
 };
 use crate::queue::{Finished, Job, JobOptions, Output, Queue};
 
@@ -25,16 +26,19 @@ const STUCK_WARNING_INTERVAL: Duration = Duration::from_secs(60);
 
 /// Connection to the cluster. It hands jobs to the workers that ask for them.
 pub struct Cluster {
-    store: ObjectStore,
+    stores: Stores,
     queue: Arc<Mutex<Queue>>,
     /// Aborted when the cluster is dropped.
     _tasks: JoinSet<()>,
 }
 
 impl Cluster {
-    pub async fn connect(url: &str) -> Result<Arc<Self>> {
-        let client = async_nats::connect(url).await?;
-        let store = open_store(&client).await?;
+    /// Connects with the files that `alloy-setup` created in `folder`.
+    pub async fn connect(folder: &Path) -> Result<Arc<Self>> {
+        let client = access::connect(folder).await?;
+        let stores = Stores::create(&client)
+            .await
+            .context("this key cannot manage the cluster")?;
         let queue = Arc::new(Mutex::new(Queue::default()));
 
         let results = client.subscribe(RESULT_SUBJECT).await?;
@@ -46,13 +50,13 @@ impl Cluster {
             .await?;
 
         let mut tasks = JoinSet::new();
-        tasks.spawn(collect_results(results, store.clone(), queue.clone()));
+        tasks.spawn(collect_results(results, stores.clone(), queue.clone()));
         tasks.spawn(renew_leases(heartbeats, queue.clone()));
-        tasks.spawn(expire_leases(store.clone(), queue.clone()));
+        tasks.spawn(expire_leases(stores.clone(), queue.clone()));
         tasks.spawn(warn_about_stuck_jobs(queue.clone()));
         tasks.spawn(hand_out_jobs(requests, client, queue.clone()));
         Ok(Arc::new(Self {
-            store,
+            stores,
             queue,
             _tasks: tasks,
         }))
@@ -67,11 +71,11 @@ impl Cluster {
     ) -> Result<Batch> {
         let batch_id = Uuid::new_v4();
         let module_name = format!("{batch_id}/module");
-        put(&self.store, &module_name, module).await?;
+        put(&self.stores.jobs, &module_name, module).await?;
         let mut environment = None;
         if let Some(env) = &options.environment {
             let object = format!("{batch_id}/environment");
-            put(&self.store, &object, &env.bundle).await?;
+            put(&self.stores.jobs, &object, &env.bundle).await?;
             let hash = env.hash.clone();
             environment = Some(EnvironmentRef { object, hash });
         }
@@ -82,14 +86,14 @@ impl Cluster {
                 .resume
                 .then(|| saved_name(module, &environment, input));
             if let Some(name) = &save_as
-                && let Ok(output) = get(&self.store, name).await
+                && let Ok(output) = get(&self.stores.jobs, name).await
             {
                 let _ = sender.send((index, Ok(output)));
                 continue;
             }
             let job_id = Uuid::new_v4().to_string();
             let input_name = format!("{job_id}/input");
-            put(&self.store, &input_name, input).await?;
+            put(&self.stores.jobs, &input_name, input).await?;
             let request = JobRequest {
                 job_id,
                 attempt: 0,
@@ -165,12 +169,12 @@ async fn renew_leases(mut heartbeats: Subscriber, queue: Arc<Mutex<Queue>>) {
     }
 }
 
-async fn expire_leases(store: ObjectStore, queue: Arc<Mutex<Queue>>) {
+async fn expire_leases(stores: Stores, queue: Arc<Mutex<Queue>>) {
     loop {
         tokio::time::sleep(LEASE_CHECK).await;
         let finished = queue.lock().unwrap().expire(Instant::now());
         for job in finished {
-            tokio::spawn(deliver(store.clone(), job));
+            tokio::spawn(deliver(stores.clone(), job));
         }
     }
 }
@@ -192,31 +196,31 @@ async fn warn_about_stuck_jobs(queue: Arc<Mutex<Queue>>) {
     }
 }
 
-async fn collect_results(mut results: Subscriber, store: ObjectStore, queue: Arc<Mutex<Queue>>) {
+async fn collect_results(mut results: Subscriber, stores: Stores, queue: Arc<Mutex<Queue>>) {
     while let Some(message) = results.next().await {
         let Some(response) = parse::<JobResponse>(&message.payload) else {
             continue;
         };
         let finished = queue.lock().unwrap().finish(response, Instant::now());
         if let Some(job) = finished {
-            tokio::spawn(deliver(store.clone(), job));
+            tokio::spawn(deliver(stores.clone(), job));
         }
     }
 }
 
 /// Sends the output to the caller and deletes the objects of the job.
-async fn deliver(store: ObjectStore, (job, result): Finished) {
-    let mut used = job.request.inputs;
+async fn deliver(stores: Stores, (job, result): Finished) {
     let output = match result {
         Ok(name) => {
-            let data = get(&store, &name).await;
-            used.push(name);
+            let data = get(&stores.outputs, &name).await;
+            // Best effort: the store expires what is left behind.
+            let _ = stores.outputs.delete(name).await;
             data
         }
         Err(error) => Err(anyhow!("job {} {error}", job.index)),
     };
     if let (Some(name), Ok(data)) = (&job.save_as, &output)
-        && let Err(error) = put(&store, name, data).await
+        && let Err(error) = put(&stores.jobs, name, data).await
     {
         eprintln!(
             "alloy: could not save the output of job {}: {error}",
@@ -225,9 +229,8 @@ async fn deliver(store: ObjectStore, (job, result): Finished) {
     }
     // The receiver is gone if the caller stopped reading the batch.
     let _ = job.sender.send((job.index, output));
-    for name in used {
-        // Best effort: the store expires what is left behind.
-        let _ = store.delete(name).await;
+    for name in job.request.inputs {
+        let _ = stores.jobs.delete(name).await;
     }
 }
 

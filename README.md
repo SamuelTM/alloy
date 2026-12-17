@@ -3,40 +3,64 @@
 Runs Python jobs on a cluster of your own machines. Each job is a file that
 defines `run(inputs: list[str]) -> bytes`: input file paths in, output bytes out.
 
-> **Early stage.** Jobs run with no sandbox, and the cluster has no
-> authentication. NATS listens on localhost only. Do not expose it to a network.
+> **Early stage.** Jobs run with no sandbox: they can read and change the files
+> of the machines that run them. Use only machines that you own.
 
-## Try it
+## Try it on one machine
 
-Requires Docker, Rust, uv and Python 3.10+.
+Requires Docker, Rust, Python 3.10+ and [uv](https://docs.astral.sh/uv).
 
 ```bash
-docker compose up -d
 cargo build --release
+./target/release/alloy-setup localhost
+docker compose up -d
 uv venv && uv pip install ./crates/alloy-python
 ```
 
-Choose what this machine gives to the cluster, then start the worker:
+`alloy-setup` created the folder `cluster`. Choose what this machine gives in
+`cluster/worker/node-config.toml`, and set `enabled = true` and
+`allow_install = true` there. Then start the worker:
 
 ```bash
-cp node-config.example.toml node-config.toml
-./target/release/alloy-worker node-config.toml
+./target/release/alloy-worker cluster/worker/node-config.toml
 ```
 
-Run the Game of Life demo on them:
+In another terminal, run a demo:
 
 ```bash
 .venv/bin/python examples/life/demo.py --cluster
 ```
 
-Without `--cluster`, the demo uses only the cores of this machine.
+Without `--cluster`, it uses only the cores of this machine, for comparison.
+
+## Use more machines
+
+1. On the main machine, run `alloy-setup` with the name or IP address that the
+   others use to reach it. If you already have a folder `cluster`, delete it
+   first. All machines will need the new files.
+
+   ```bash
+   ./target/release/alloy-setup 192.168.0.10
+   ```
+
+2. Open the server to the network. Connections are encrypted and need a key.
+
+   ```bash
+   ALLOY_BIND=0.0.0.0 docker compose up -d --force-recreate
+   ```
+
+3. Copy the folder `cluster/worker` to each machine over a safe channel, edit its
+   `node-config.toml`, and start `alloy-worker` there.
+
+Keep `cluster/master` on the main machine. Whoever has it can run code on every
+worker. Workers share one key, which cannot send jobs.
 
 ## Write a job
 
 ```python
 import alloy
 
-cluster = alloy.connect()
+cluster = alloy.connect("cluster/master")
 for output in cluster.map("job.py", [b"first", b"second"], threads=1, ram_mb=512):
     print(output)
 ```

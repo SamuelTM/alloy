@@ -7,6 +7,8 @@ import time
 
 import pytest
 
+from conftest import MASTER_ACCESS
+
 ECHO = """
 def run(inputs):
     return open(inputs[0], "rb").read()
@@ -197,7 +199,7 @@ def run(inputs):
     inputs = [f"{tmp_path} {i}".encode() for i in range(6)]
     script = f"""
 import os, alloy
-batch = alloy.connect().map({str(path)!r}, {inputs!r}, resume=True)
+batch = alloy.connect({str(MASTER_ACCESS)!r}).map({str(path)!r}, {inputs!r}, resume=True)
 next(batch), next(batch)
 os.kill(os.getpid(), 9)
 """

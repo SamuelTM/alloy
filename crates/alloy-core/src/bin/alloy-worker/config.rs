@@ -12,13 +12,15 @@ pub struct Config {
     pub node: Node,
     pub limits: Limits,
     pub engines: Engines,
+    /// Where the file is. The access to the cluster is next to it.
+    #[serde(skip)]
+    pub folder: PathBuf,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Node {
     pub name: String,
-    pub nats_url: String,
     /// Where jobs run. A relative path starts at the folder of the config file.
     #[serde(default = "default_data_dir")]
     pub data_dir: PathBuf,
@@ -103,6 +105,7 @@ impl Config {
         let folder = std::path::absolute(path)?;
         let folder = folder.parent().context("the config file has no folder")?;
         config.node.data_dir = folder.join(&config.node.data_dir);
+        config.folder = folder.into();
         Ok(config)
     }
 
@@ -121,11 +124,16 @@ mod tests {
 
     #[test]
     fn example_config_is_valid() {
-        let example = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../node-config.example.toml"
-        );
-        let config = Config::load(Path::new(example)).unwrap();
-        assert!(config.node.data_dir.is_absolute());
+        let example = include_str!("../../../../../node-config.example.toml");
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("node-config.toml");
+
+        std::fs::write(&path, example).unwrap();
+        let error = Config::load(&path).err().unwrap();
+        assert!(error.to_string().contains("no sandbox"));
+
+        std::fs::write(&path, example.replace("enabled = false", "enabled = true")).unwrap();
+        let config = Config::load(&path).unwrap();
+        assert_eq!(config.node.data_dir, folder.path().join("alloy-data"));
     }
 }

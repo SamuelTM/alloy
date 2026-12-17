@@ -1,10 +1,13 @@
 services:
   nats:
     image: nats:2
-    command: ["--jetstream", "--store_dir", "/data"]
-    # Localhost only: there is no authentication yet, and whoever reaches this
-    # port can run code on every worker.
-    ports: ["127.0.0.1:4222:4222"]
-    volumes: ["nats-data:/data"]
+    command: ["--config", "/etc/alloy/nats.conf"]
+    # Only this machine can connect by default. To let others in:
+    # ALLOY_BIND=0.0.0.0 docker compose up -d
+    ports: ["${ALLOY_BIND:-127.0.0.1}:4222:4222"]
+    volumes:
+      - ./cluster/server:/etc/alloy:ro
+      - nats-data:/data
+    restart: unless-stopped
 volumes:
   nats-data:

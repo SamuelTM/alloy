@@ -1,3 +1,4 @@
+import shutil
 import subprocess
 import sys
 import time
@@ -6,13 +7,15 @@ from pathlib import Path
 import alloy
 import pytest
 
-WORKER = Path(__file__).parent.parent / "target/debug/alloy-worker"
+ROOT = Path(__file__).parent.parent
+WORKER = ROOT / "target/debug/alloy-worker"
+MASTER_ACCESS = ROOT / "cluster/master"
+WORKER_ACCESS = ROOT / "cluster/worker"
 
 
 CONFIG = """
 [node]
 name = "{name}"
-nats_url = "nats://127.0.0.1:4222"
 
 [limits.cpu]
 max_threads = {threads}
@@ -40,7 +43,7 @@ def start_worker(tmp_path):
     ) -> subprocess.Popen:
         name = f"worker-{len(processes)}"
         path = tmp_path / name / "node-config.toml"
-        path.parent.mkdir()
+        shutil.copytree(WORKER_ACCESS, path.parent)
         path.write_text(
             CONFIG.format(
                 name=name,
@@ -61,7 +64,7 @@ def start_worker(tmp_path):
 
 @pytest.fixture
 def cluster():
-    return alloy.connect()
+    return alloy.connect(MASTER_ACCESS)
 
 
 @pytest.fixture

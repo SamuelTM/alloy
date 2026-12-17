@@ -5,10 +5,17 @@
 
 use std::time::Duration;
 
-use anyhow::Result;
-use async_nats::jetstream::{self, object_store};
+use anyhow::{Context, Result};
+use async_nats::Client;
+use async_nats::jetstream::{
+    self,
+    object_store::{self, ObjectStore},
+};
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncReadExt;
+use tokio::time::timeout;
+
+const STALL_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// A worker publishes a `WorkRequest` here. The reply is an `Option<JobRequest>`.
 pub const WORK_SUBJECT: &str = "alloy.work";
@@ -132,26 +139,63 @@ pub enum FailReason {
     ResourceLimitExceeded,
 }
 
-pub async fn open_store(client: &async_nats::Client) -> Result<object_store::ObjectStore> {
-    let config = object_store::Config {
-        bucket: "alloy".into(),
-        // shortcut: expiry is the only cleanup for modules and abandoned batches,
-        // delete them explicitly when batches can outlive a week.
-        max_age: Duration::from_secs(7 * 24 * 60 * 60),
-        ..Default::default()
-    };
-    Ok(jetstream::new(client.clone())
-        .create_object_store(config)
-        .await?)
+/// Only the master writes here: modules, environments, inputs and saved outputs.
+pub const JOBS_BUCKET: &str = "alloy-jobs";
+/// Workers write here.
+pub const OUTPUTS_BUCKET: &str = "alloy-outputs";
+
+#[derive(Clone)]
+pub struct Stores {
+    pub jobs: ObjectStore,
+    pub outputs: ObjectStore,
 }
 
-pub async fn put(store: &object_store::ObjectStore, name: &str, mut data: &[u8]) -> Result<()> {
+impl Stores {
+    /// Creates the buckets that do not exist yet. Only the master may do it.
+    pub async fn create(client: &Client) -> Result<Self> {
+        let context = jetstream::new(client.clone());
+        let create = |bucket: &str| {
+            context.create_object_store(object_store::Config {
+                bucket: bucket.into(),
+                // shortcut: expiry is the only cleanup for modules and abandoned batches,
+                // delete them explicitly when batches can outlive a week.
+                max_age: Duration::from_secs(7 * 24 * 60 * 60),
+                ..Default::default()
+            })
+        };
+        Ok(Self {
+            jobs: create(JOBS_BUCKET).await?,
+            outputs: create(OUTPUTS_BUCKET).await?,
+        })
+    }
+
+    /// Fails if no master has connected to the cluster yet.
+    pub async fn open(client: &Client) -> Result<Self> {
+        let context = jetstream::new(client.clone());
+        Ok(Self {
+            jobs: context.get_object_store(JOBS_BUCKET).await?,
+            outputs: context.get_object_store(OUTPUTS_BUCKET).await?,
+        })
+    }
+}
+
+pub async fn put(store: &ObjectStore, name: &str, mut data: &[u8]) -> Result<()> {
     store.put(name, &mut data).await?;
     Ok(())
 }
 
-pub async fn get(store: &object_store::ObjectStore, name: &str) -> Result<Vec<u8>> {
+/// Fails if the transfer stalls. The client would wait forever, and a job with a
+/// stalled download would keep its lease.
+pub async fn get(store: &ObjectStore, name: &str) -> Result<Vec<u8>> {
+    let stalled = || format!("the download of {name} stalled");
     let mut data = Vec::new();
-    store.get(name).await?.read_to_end(&mut data).await?;
+    let mut object = timeout(STALL_TIMEOUT, store.get(name))
+        .await
+        .with_context(stalled)??;
+    while timeout(STALL_TIMEOUT, object.read_buf(&mut data))
+        .await
+        .with_context(stalled)??
+        > 0
+    {}
     Ok(data)
 }
