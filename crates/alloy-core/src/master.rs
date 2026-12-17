@@ -1,39 +1,30 @@
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow};
 use async_nats::jetstream::object_store::ObjectStore;
 use async_nats::{Client, Subscriber};
 use futures_util::StreamExt;
+use serde::de::DeserializeOwned;
 use tokio::sync::mpsc;
-use tokio::task::JoinHandle;
+use tokio::task::JoinSet;
 use uuid::Uuid;
 
 use crate::protocol::{
-    JobRequest, JobResponse, Outcome, RESULT_SUBJECT, WORK_SUBJECT, get, open_store, put,
+    HEARTBEAT_SUBJECT, Heartbeat, JobRequest, JobResponse, RESULT_SUBJECT, WORK_SUBJECT, get,
+    open_store, put,
 };
+use crate::queue::{Finished, Job, JobOptions, Output, Queue};
 
-type Output = Result<Vec<u8>>;
-
-struct Job {
-    request: JobRequest,
-    index: usize,
-    sender: mpsc::UnboundedSender<(usize, Output)>,
-}
-
-// shortcut: a job whose worker disappears stays in `running` forever,
-// add leases before running workers on machines that can go away.
-#[derive(Default)]
-struct Queue {
-    pending: VecDeque<Job>,
-    running: HashMap<String, Job>,
-}
+const LEASE_CHECK: Duration = Duration::from_secs(1);
 
 /// Connection to the cluster. It hands jobs to the workers that ask for them.
 pub struct Cluster {
     store: ObjectStore,
     queue: Arc<Mutex<Queue>>,
-    tasks: [JoinHandle<()>; 2],
+    /// Aborted when the cluster is dropped.
+    _tasks: JoinSet<()>,
 }
 
 impl Cluster {
@@ -43,25 +34,32 @@ impl Cluster {
         let queue = Arc::new(Mutex::new(Queue::default()));
 
         let results = client.subscribe(RESULT_SUBJECT).await?;
+        let heartbeats = client.subscribe(HEARTBEAT_SUBJECT).await?;
         // The queue group sends each request to a single master, so two scripts
         // running at the same time never hand two jobs to the same request.
         let requests = client
             .queue_subscribe(WORK_SUBJECT, "masters".into())
             .await?;
 
-        let tasks = [
-            tokio::spawn(collect_results(results, store.clone(), queue.clone())),
-            tokio::spawn(hand_out_jobs(requests, client, queue.clone())),
-        ];
+        let mut tasks = JoinSet::new();
+        tasks.spawn(collect_results(results, store.clone(), queue.clone()));
+        tasks.spawn(renew_leases(heartbeats, queue.clone()));
+        tasks.spawn(expire_leases(store.clone(), queue.clone()));
+        tasks.spawn(hand_out_jobs(requests, client, queue.clone()));
         Ok(Arc::new(Self {
             store,
             queue,
-            tasks,
+            _tasks: tasks,
         }))
     }
 
     /// Runs `module` once per input.
-    pub async fn map(self: &Arc<Self>, module: &[u8], inputs: &[Vec<u8>]) -> Result<Batch> {
+    pub async fn map(
+        self: &Arc<Self>,
+        module: &[u8],
+        inputs: &[Vec<u8>],
+        options: &JobOptions,
+    ) -> Result<Batch> {
         let module_name = format!("{}/module", Uuid::new_v4());
         put(&self.store, &module_name, module).await?;
 
@@ -72,14 +70,14 @@ impl Cluster {
             put(&self.store, &input_name, input).await?;
             let request = JobRequest {
                 job_id,
+                attempt: 0,
                 module: module_name.clone(),
                 inputs: vec![input_name],
+                timeout_ms: options.timeout.as_millis() as u64,
+                lease_ms: options.lease.as_millis() as u64,
             };
-            self.queue.lock().unwrap().pending.push_back(Job {
-                request,
-                index,
-                sender: sender.clone(),
-            });
+            let job = Job::new(request, index, sender.clone());
+            self.queue.lock().unwrap().push(job);
         }
         Ok(Batch {
             _cluster: self.clone(),
@@ -87,14 +85,6 @@ impl Cluster {
             ready: BTreeMap::new(),
             next: 0,
         })
-    }
-}
-
-impl Drop for Cluster {
-    fn drop(&mut self) {
-        for task in &self.tasks {
-            task.abort();
-        }
     }
 }
 
@@ -125,7 +115,7 @@ impl Batch {
 async fn hand_out_jobs(mut requests: Subscriber, client: Client, queue: Arc<Mutex<Queue>>) {
     while let Some(message) = requests.next().await {
         let Some(reply) = message.reply else { continue };
-        let request = next_job(&mut queue.lock().unwrap());
+        let request = queue.lock().unwrap().take(Instant::now());
         let body = serde_json::to_vec(&request).expect("job requests are valid JSON");
         if let Err(error) = client.publish(reply, body.into()).await {
             eprintln!("alloy: could not hand out a job: {error}");
@@ -133,49 +123,57 @@ async fn hand_out_jobs(mut requests: Subscriber, client: Client, queue: Arc<Mute
     }
 }
 
-fn next_job(queue: &mut Queue) -> Option<JobRequest> {
-    while let Some(job) = queue.pending.pop_front() {
-        // Skip jobs from batches that nobody is reading anymore.
-        if job.sender.is_closed() {
-            continue;
+async fn renew_leases(mut heartbeats: Subscriber, queue: Arc<Mutex<Queue>>) {
+    while let Some(message) = heartbeats.next().await {
+        if let Some(heartbeat) = parse::<Heartbeat>(&message.payload) {
+            queue.lock().unwrap().renew(&heartbeat, Instant::now());
         }
-        let request = job.request.clone();
-        queue.running.insert(request.job_id.clone(), job);
-        return Some(request);
     }
-    None
+}
+
+async fn expire_leases(store: ObjectStore, queue: Arc<Mutex<Queue>>) {
+    loop {
+        tokio::time::sleep(LEASE_CHECK).await;
+        let finished = queue.lock().unwrap().expire(Instant::now());
+        for job in finished {
+            tokio::spawn(deliver(store.clone(), job));
+        }
+    }
 }
 
 async fn collect_results(mut results: Subscriber, store: ObjectStore, queue: Arc<Mutex<Queue>>) {
     while let Some(message) = results.next().await {
-        let response: JobResponse = match serde_json::from_slice(&message.payload) {
-            Ok(response) => response,
-            Err(error) => {
-                eprintln!("alloy: ignoring an invalid result: {error}");
-                continue;
-            }
-        };
-        // Unknown jobs are duplicates or belong to another master.
-        let Some(job) = queue.lock().unwrap().running.remove(&response.job_id) else {
+        let Some(response) = parse::<JobResponse>(&message.payload) else {
             continue;
         };
-        let store = store.clone();
-        tokio::spawn(async move {
-            let mut used = job.request.inputs;
-            let output = match response.outcome {
-                Outcome::Success { output } => {
-                    let data = get(&store, &output).await;
-                    used.push(output);
-                    data
-                }
-                Outcome::Failed { error } => Err(anyhow!("job {} failed:\n{error}", job.index)),
-            };
-            // The receiver is gone if the caller stopped reading the batch.
-            let _ = job.sender.send((job.index, output));
-            for name in used {
-                // Best effort: the store expires what is left behind.
-                let _ = store.delete(name).await;
-            }
-        });
+        let finished = queue.lock().unwrap().finish(response);
+        if let Some(job) = finished {
+            tokio::spawn(deliver(store.clone(), job));
+        }
     }
+}
+
+/// Sends the output to the caller and deletes the objects of the job.
+async fn deliver(store: ObjectStore, (job, result): Finished) {
+    let mut used = job.request.inputs;
+    let output = match result {
+        Ok(name) => {
+            let data = get(&store, &name).await;
+            used.push(name);
+            data
+        }
+        Err(error) => Err(anyhow!("job {} {error}", job.index)),
+    };
+    // The receiver is gone if the caller stopped reading the batch.
+    let _ = job.sender.send((job.index, output));
+    for name in used {
+        // Best effort: the store expires what is left behind.
+        let _ = store.delete(name).await;
+    }
+}
+
+fn parse<T: DeserializeOwned>(payload: &[u8]) -> Option<T> {
+    serde_json::from_slice(payload)
+        .inspect_err(|error| eprintln!("alloy: ignoring an invalid message: {error}"))
+        .ok()
 }

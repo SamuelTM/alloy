@@ -18,6 +18,7 @@ dependencies = [
  "anyhow",
  "async-nats",
  "futures-util",
+ "libc",
  "serde",
  "serde_json",
  "tempfile",

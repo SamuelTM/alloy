@@ -33,6 +33,5 @@ Without `--cluster`, the demo uses only the cores of this machine.
 ## Test
 
 ```bash
-cargo build && .venv/bin/python tests/test_end_to_end.py
-python3 examples/life/test_life.py
+./check.sh
 ```

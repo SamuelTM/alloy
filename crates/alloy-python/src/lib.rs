@@ -5,6 +5,8 @@ use std::path::PathBuf;
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
+use alloy_core::JobOptions;
+use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
 use tokio::runtime::Runtime;
@@ -36,9 +38,31 @@ impl Cluster {
     /// Runs the Python file `module` once per input, on any worker.
     ///
     /// Returns an iterator over the outputs, in the same order as the inputs.
-    fn map(&self, py: Python<'_>, module: PathBuf, inputs: Vec<Vec<u8>>) -> PyResult<Batch> {
+    /// A job that fails, takes longer than `timeout_s` or loses its worker for
+    /// `lease_s` is tried again, up to 3 times in total.
+    #[pyo3(signature = (module, inputs, *, timeout_s = 3600.0, lease_s = 30.0))]
+    fn map(
+        &self,
+        py: Python<'_>,
+        module: PathBuf,
+        inputs: Vec<Vec<u8>>,
+        timeout_s: f64,
+        lease_s: f64,
+    ) -> PyResult<Batch> {
+        let options = JobOptions {
+            timeout: seconds("timeout_s", timeout_s)?,
+            lease: seconds("lease_s", lease_s)?,
+        };
         let module = std::fs::read(module)?;
-        Ok(Batch(wait(py, self.0.map(&module, &inputs))??))
+        let batch = wait(py, self.0.map(&module, &inputs, &options))??;
+        Ok(Batch(batch))
+    }
+}
+
+fn seconds(name: &str, value: f64) -> PyResult<Duration> {
+    match Duration::try_from_secs_f64(value) {
+        Ok(duration) if duration >= Duration::from_millis(1) => Ok(duration),
+        _ => Err(PyValueError::new_err(format!("{name} must be positive"))),
     }
 }
 
