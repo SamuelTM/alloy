@@ -126,5 +126,5 @@ Change `version` in `crates/alloy-core/Cargo.toml`, commit, and push a tag with 
 same number. GitHub builds the programs for Windows, Linux and macOS.
 
 ```bash
-git tag v0.1.0 && git push origin main v0.1.0
+git tag v0.2.0 && git push origin main v0.2.0
 ```
