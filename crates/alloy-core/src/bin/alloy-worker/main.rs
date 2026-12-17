@@ -69,7 +69,11 @@ async fn main() -> Result<()> {
     )?;
 
     let client = access::connect(&config.folder).await?;
-    log(format!("{} is waiting for jobs", config.node.name));
+    log(format!(
+        "{} is waiting for jobs (alloy {})",
+        config.node.name,
+        env!("CARGO_PKG_VERSION")
+    ));
     // They do not exist until the first master connects.
     let stores = loop {
         match Stores::open(&client).await {

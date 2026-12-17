@@ -52,22 +52,27 @@ Without `--cluster`, it uses only the cores of this machine, for comparison.
 3. Copy the folder `cluster/worker` to each machine over a safe channel, edit its
    `node-config.toml`, and start `alloy-worker` there.
 
+The machines that only run jobs do not need Rust. Download the worker from the
+[latest release](https://github.com/SamuelTM/alloy/releases/latest). To update it,
+stop the worker, replace the program and start it again. The other files stay.
+
+```powershell
+# Windows
+curl.exe -fLo alloy-worker.exe https://github.com/SamuelTM/alloy/releases/latest/download/alloy-worker-windows-x86_64.exe
+```
+
+```bash
+# Linux
+curl -fLo alloy-worker https://github.com/SamuelTM/alloy/releases/latest/download/alloy-worker-linux-x86_64
+chmod +x alloy-worker
+```
+
 On Linux, the worker can also run in a container, which keeps jobs away from the
 files of the machine:
 
 ```bash
 docker build -t alloy-worker .
 docker run -d --name alloy-worker -v "$PWD/cluster/worker:/alloy" alloy-worker
-```
-
-To build the Windows worker from another system, with Docker:
-
-```bash
-docker run --rm -v "$PWD:/src:ro" -v "$PWD/dist:/out" -e CARGO_TARGET_DIR=/tmp/target -w /src rust:1-slim-trixie sh -c '
-  apt-get update && apt-get install -y gcc-mingw-w64-x86-64 &&
-  rustup target add x86_64-pc-windows-gnu &&
-  cargo build --locked --release --target x86_64-pc-windows-gnu --bin alloy-worker &&
-  cp /tmp/target/x86_64-pc-windows-gnu/release/alloy-worker.exe /out/'
 ```
 
 Keep `cluster/master` on the main machine. Whoever has it can run code on every
@@ -113,4 +118,13 @@ waits and alloy says why.
 
 ```bash
 ./check.sh
+```
+
+## Release
+
+Change `version` in `crates/alloy-core/Cargo.toml`, commit, and push a tag with the
+same number. GitHub builds the programs for Windows, Linux and macOS.
+
+```bash
+git tag v0.1.0 && git push origin main v0.1.0
 ```

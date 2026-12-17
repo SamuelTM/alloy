@@ -1,0 +1,74 @@
+# Builds the programs for each system. A tag like v0.1.0 also publishes them.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - system: windows-x86_64
+            runner: windows-latest
+            target: x86_64-pc-windows-msvc
+            extension: .exe
+            # Without this, the program needs the Visual C++ runtime.
+            rustflags: -C target-feature=+crt-static
+          - system: linux-x86_64
+            runner: ubuntu-latest
+            # Runs on any distribution, whatever its libc.
+            target: x86_64-unknown-linux-musl
+          - system: macos-arm64
+            runner: macos-latest
+            target: aarch64-apple-darwin
+    runs-on: ${{ matrix.runner }}
+    env:
+      RUSTFLAGS: ${{ matrix.rustflags }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check that the tag matches Cargo.toml
+        if: github.ref_type == 'tag'
+        run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" crates/alloy-core/Cargo.toml
+      - name: Install the musl compiler
+        if: contains(matrix.target, 'musl')
+        run: sudo apt-get update && sudo apt-get install --yes musl-tools
+      - run: rustup target add ${{ matrix.target }}
+      - run: cargo test --locked --release --target ${{ matrix.target }}
+      - run: cargo build --locked --release --target ${{ matrix.target }}
+      - name: Name the files after the system
+        run: |
+          mkdir dist
+          for program in alloy-worker alloy-setup; do
+            cp "target/${{ matrix.target }}/release/$program${{ matrix.extension }}" \
+              "dist/$program-${{ matrix.system }}${{ matrix.extension }}"
+          done
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.system }}
+          path: dist/
+          if-no-files-found: error
+
+  publish:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - run: gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
