@@ -45,6 +45,19 @@ Each job declares what it needs, and only goes to machines with that much to
 spare. A job that uses more memory than it declared is stopped. Threads and disk
 are trusted: the worker reserves them, but does not measure them.
 
+### Packages
+
+Pass `env="pyproject.toml"` to use the packages of a [uv](https://docs.astral.sh/uv)
+project. Machines with `allow_install = true` install the exact versions of its
+`uv.lock` in an isolated environment, once, without touching their own Python.
+Isolated means separate packages. It is not a sandbox.
+
+```bash
+.venv/bin/python examples/mandelbrot/demo.py
+```
+
+### When a machine cannot run a job
+
 If a machine cannot run a job, the job goes to another one. If none can, the job
 waits and alloy says why.
 
