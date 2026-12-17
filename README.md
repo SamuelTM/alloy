@@ -121,3 +121,7 @@ times. If no machine can take it, it waits, and alloy tells you why.
 
 To publish a version, update the version numbers, commit, and push a tag such as
 `v0.2.0`. GitHub builds the programs and adds them to the release.
+
+## License
+
+[MIT](LICENSE)
