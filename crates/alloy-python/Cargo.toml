@@ -1,6 +1,6 @@
 [package]
 name = "alloy-python"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2024"
 license = "MIT"
 publish = false
@@ -10,6 +10,6 @@ name = "alloy"
 crate-type = ["cdylib"]
 
 [dependencies]
-alloy-core = { version = "0.1.1", path = "../alloy-core" }
+alloy-core = { version = "0.2.0", path = "../alloy-core" }
 pyo3 = { version = "0.30.1", features = ["abi3-py310", "anyhow"] }
 tokio = { version = "1.54.2", features = ["rt-multi-thread", "time"] }
