@@ -165,19 +165,12 @@ def test_two_workers_cannot_share_a_folder(start_worker):
 
 
 def test_refused_jobs_wait_for_a_node_that_can_run_them(
-    start_worker, cluster, module, capfd
+    start_worker, cluster, module, wait_for_error
 ):
     start_worker(python="/missing/python")
     batch = cluster.map(module(ECHO), [b"a", b"b"])
 
-    errors = ""
-
-    def warned() -> bool:
-        nonlocal errors
-        errors += capfd.readouterr().err
-        return "NO_ELIGIBLE_WORKER" in errors
-
-    wait_until(warned)
+    errors = wait_for_error("NO_ELIGIBLE_WORKER")
     assert "2 jobs waiting" in errors
     assert "could not start /missing/python" in errors
 

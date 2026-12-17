@@ -1,5 +1,6 @@
 //! Protocol shared by the master and the workers, plus the master itself.
 
+pub mod environment;
 mod master;
 pub mod protocol;
 mod queue;

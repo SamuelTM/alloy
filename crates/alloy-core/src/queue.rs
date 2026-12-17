@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc;
 
+use crate::environment::Environment;
 use crate::protocol::{
     FailReason, Heartbeat, JobRequest, JobResponse, Outcome, Resources, WorkRequest,
 };
@@ -18,6 +19,7 @@ const WORKER_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Debug)]
 pub struct JobOptions {
+    pub environment: Option<Environment>,
     pub resources: Resources,
     pub timeout: Duration,
     pub lease: Duration,
@@ -59,6 +61,7 @@ impl Job {
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct Kind {
     module: String,
+    environment: Option<String>,
     resources: Resources,
 }
 
@@ -66,8 +69,13 @@ impl Kind {
     fn of(request: &JobRequest) -> Self {
         Self {
             module: request.module.clone(),
+            environment: request.environment.as_ref().map(|env| env.hash.clone()),
             resources: request.resources,
         }
+    }
+
+    fn can_run_on(&self, resources: &Resources, allow_install: bool) -> bool {
+        self.resources.fits(resources) && (allow_install || self.environment.is_none())
     }
 }
 
@@ -78,6 +86,7 @@ struct Refusal {
 
 struct SeenWorker {
     limits: Resources,
+    allow_install: bool,
     at: Instant,
 }
 
@@ -107,6 +116,7 @@ impl Queue {
     pub fn take(&mut self, work: &WorkRequest, now: Instant) -> Option<JobRequest> {
         let seen = SeenWorker {
             limits: work.limits,
+            allow_install: work.allow_install,
             at: now,
         };
         self.workers.insert(work.session.clone(), seen);
@@ -121,7 +131,8 @@ impl Queue {
         });
         let position = self.pending.iter().position(|id| {
             let kind = Kind::of(&self.jobs[id].request);
-            kind.resources.fits(&work.free) && !self.refused(&work.session, &kind, now)
+            kind.can_run_on(&work.free, work.allow_install)
+                && !self.refused(&work.session, &kind, now)
         })?;
         let id = self.pending.remove(position)?;
         let job = self.jobs.get_mut(&id)?;
@@ -148,7 +159,8 @@ impl Queue {
         }
         stuck.retain(|kind, _| {
             !self.workers.iter().any(|(session, worker)| {
-                kind.resources.fits(&worker.limits) && !self.refused(session, kind, now)
+                kind.can_run_on(&worker.limits, worker.allow_install)
+                    && !self.refused(session, kind, now)
             })
         });
 
@@ -164,6 +176,9 @@ impl Queue {
              that needs {threads} threads, {ram_mb} MB of RAM and {disk_mb} MB of disk",
             self.workers.len()
         );
+        if kind.environment.is_some() {
+            text += " and allow_install";
+        }
         let refusal = self.refusals.iter().find(|((_, other), _)| other == kind);
         if let Some((_, refusal)) = refusal {
             text += &format!(". Refused by {}", refusal.message);
@@ -253,6 +268,7 @@ impl Queue {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocol::EnvironmentRef;
 
     const LEASE: Duration = Duration::from_secs(30);
     const NEEDED: Resources = Resources {
@@ -267,6 +283,7 @@ mod tests {
             job_id: "a".into(),
             attempt: 0,
             module: String::new(),
+            environment: None,
             inputs: vec![],
             resources: NEEDED,
             timeout_ms: 0,
@@ -282,6 +299,7 @@ mod tests {
             worker: session.into(),
             session: session.into(),
             limits: free,
+            allow_install: false,
             free,
         }
     }
@@ -383,6 +401,21 @@ mod tests {
         queue.take(&busy, now);
         assert!(queue.stuck(now).is_none());
         assert!(queue.stuck(now + WORKER_TIMEOUT).is_some());
+    }
+
+    #[test]
+    fn job_with_packages_only_goes_to_nodes_that_may_install_them() {
+        let (mut queue, _receiver) = queue_with_job();
+        let now = Instant::now();
+        queue.jobs.get_mut("a").unwrap().request.environment = Some(EnvironmentRef {
+            object: String::new(),
+            hash: String::new(),
+        });
+        let mut node = worker("first", NEEDED);
+        assert!(queue.take(&node, now).is_none());
+        assert!(queue.stuck(now).unwrap().contains("allow_install"));
+        node.allow_install = true;
+        assert!(queue.take(&node, now).is_some());
     }
 
     #[test]

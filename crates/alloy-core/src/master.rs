@@ -12,8 +12,8 @@ use tokio::task::JoinSet;
 use uuid::Uuid;
 
 use crate::protocol::{
-    HEARTBEAT_SUBJECT, Heartbeat, JobRequest, JobResponse, RESULT_SUBJECT, WORK_SUBJECT,
-    WorkRequest, get, open_store, put,
+    EnvironmentRef, HEARTBEAT_SUBJECT, Heartbeat, JobRequest, JobResponse, RESULT_SUBJECT,
+    WORK_SUBJECT, WorkRequest, get, open_store, put,
 };
 use crate::queue::{Finished, Job, JobOptions, Output, Queue};
 
@@ -64,8 +64,16 @@ impl Cluster {
         inputs: &[Vec<u8>],
         options: &JobOptions,
     ) -> Result<Batch> {
-        let module_name = format!("{}/module", Uuid::new_v4());
+        let batch_id = Uuid::new_v4();
+        let module_name = format!("{batch_id}/module");
         put(&self.store, &module_name, module).await?;
+        let mut environment = None;
+        if let Some(env) = &options.environment {
+            let object = format!("{batch_id}/environment");
+            put(&self.store, &object, &env.bundle).await?;
+            let hash = env.hash.clone();
+            environment = Some(EnvironmentRef { object, hash });
+        }
 
         let (sender, receiver) = mpsc::unbounded_channel();
         for (index, input) in inputs.iter().enumerate() {
@@ -76,6 +84,7 @@ impl Cluster {
                 job_id,
                 attempt: 0,
                 module: module_name.clone(),
+                environment: environment.clone(),
                 inputs: vec![input_name],
                 resources: options.resources,
                 timeout_ms: options.timeout.as_millis() as u64,

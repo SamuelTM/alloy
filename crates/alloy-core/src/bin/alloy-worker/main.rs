@@ -3,6 +3,7 @@
 //! There is no sandbox: jobs run with the permissions of this process.
 
 mod config;
+mod environments;
 mod monitor;
 mod process;
 
@@ -22,6 +23,7 @@ use tokio::task::JoinSet;
 use uuid::Uuid;
 
 use config::Config;
+use environments::Environments;
 use monitor::Monitor;
 
 const IDLE_WAIT: Duration = Duration::from_millis(500);
@@ -33,6 +35,7 @@ struct Worker {
     store: ObjectStore,
     monitor: Monitor,
     jobs_dir: PathBuf,
+    environments: Environments,
 }
 
 #[tokio::main]
@@ -52,6 +55,18 @@ async fn main() -> Result<()> {
     let _ = std::fs::remove_dir_all(&jobs_dir);
     std::fs::create_dir_all(&jobs_dir)?;
 
+    let native = &config.engines.native;
+    if native.allow_install {
+        let uv = tokio::process::Command::new("uv").arg("--version").output();
+        uv.await
+            .context("allow_install needs uv, which could not be started")?;
+    }
+    let environments = Environments::open(
+        data_dir,
+        Duration::from_secs(native.install_timeout_s),
+        config.limits.storage.max_mb,
+    )?;
+
     let client = async_nats::connect(&config.node.nats_url).await?;
     let store = open_store(&client).await?;
     println!("{} is waiting for jobs", config.node.name);
@@ -62,6 +77,7 @@ async fn main() -> Result<()> {
         store,
         monitor: Monitor::start()?,
         jobs_dir,
+        environments,
     };
     Arc::new(worker).serve().await
 }
@@ -102,6 +118,7 @@ impl Worker {
             worker: self.config.node.name.clone(),
             session: self.session.clone(),
             limits: self.config.resources(),
+            allow_install: self.config.engines.native.allow_install,
             free,
         };
         let body = serde_json::to_vec(&request).expect("requests are valid JSON");
@@ -174,8 +191,21 @@ impl Worker {
             inputs.push(path);
         }
 
+        let mut environment = None;
+        if let Some(env) = &job.environment {
+            let bundle = get(&self.store, &env.object);
+            let prepared = self
+                .environments
+                .prepare(&env.hash, job.resources.disk_mb, bundle);
+            environment = Some(prepared.await.context("ENV_SETUP_FAILED")?);
+        }
+        let python = match &environment {
+            Some(environment) => &environment.python,
+            None => &self.config.engines.native.python,
+        };
+
         let result = process::run(
-            &self.config.engines.native.python,
+            python,
             folder.path(),
             &inputs,
             job,

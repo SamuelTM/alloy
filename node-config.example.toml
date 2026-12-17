@@ -13,8 +13,11 @@ priority = "low"  # "low" gives way to your own programs, or "normal"
 max_mb = 2048     # Sum of the memory of all running jobs
 
 [limits.storage]
-max_mb = 10000    # Sum of the disk space of all running jobs
+max_mb = 10000    # Sum of the disk space of all running jobs and environments
 
 [engines.native]
 enabled = true    # Runs Python jobs. NO SANDBOX: only for machines you own
-# python = "python3"
+# python = "python3"       # Used by jobs that bring no packages
+allow_install = false     # Lets jobs install packages in isolated environments
+                          # (needs uv: https://docs.astral.sh/uv)
+install_timeout_s = 900

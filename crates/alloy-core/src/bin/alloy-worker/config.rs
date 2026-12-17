@@ -71,6 +71,15 @@ pub struct Native {
     /// Interpreter for jobs.
     #[serde(default = "default_python")]
     pub python: PathBuf,
+    /// Lets jobs bring packages, which go to isolated environments.
+    #[serde(default)]
+    pub allow_install: bool,
+    #[serde(default = "default_install_timeout")]
+    pub install_timeout_s: u64,
+}
+
+fn default_install_timeout() -> u64 {
+    900
 }
 
 fn default_python() -> PathBuf {

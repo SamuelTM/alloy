@@ -1,5 +1,6 @@
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import alloy
@@ -25,6 +26,7 @@ max_mb = 1000
 [engines.native]
 enabled = true
 python = '{python}'
+allow_install = {allow_install}
 """
 
 
@@ -33,12 +35,20 @@ def start_worker(tmp_path):
     """Starts workers that are killed at the end of the test."""
     processes = []
 
-    def start(threads=1, ram_mb=1000, python=sys.executable) -> subprocess.Popen:
+    def start(
+        threads=1, ram_mb=1000, python=sys.executable, allow_install=False
+    ) -> subprocess.Popen:
         name = f"worker-{len(processes)}"
         path = tmp_path / name / "node-config.toml"
         path.parent.mkdir()
         path.write_text(
-            CONFIG.format(name=name, threads=threads, ram_mb=ram_mb, python=python)
+            CONFIG.format(
+                name=name,
+                threads=threads,
+                ram_mb=ram_mb,
+                python=python,
+                allow_install=str(allow_install).lower(),
+            )
         )
         processes.append(subprocess.Popen([WORKER, path]))
         return processes[-1]
@@ -64,3 +74,19 @@ def module(tmp_path):
         return path
 
     return write
+
+
+@pytest.fixture
+def wait_for_error(capfd):
+    """Waits for a text in the error output, and returns all of the output."""
+
+    def wait(text: str, seconds: float = 30) -> str:
+        errors = ""
+        deadline = time.monotonic() + seconds
+        while text not in errors:
+            assert time.monotonic() < deadline, f"timed out, got: {errors}"
+            time.sleep(0.05)
+            errors += capfd.readouterr().err
+        return errors
+
+    return wait

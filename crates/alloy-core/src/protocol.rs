@@ -58,8 +58,17 @@ pub struct WorkRequest {
     pub session: String,
     /// What the worker gives when it is idle.
     pub limits: Resources,
+    /// Whether the node may install Python packages for a job.
+    pub allow_install: bool,
     /// What the worker can give right now.
     pub free: Resources,
+}
+
+/// Object with the files of an `Environment`, and their hash.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct EnvironmentRef {
+    pub object: String,
+    pub hash: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -69,6 +78,8 @@ pub struct JobRequest {
     pub attempt: u32,
     /// Object holding the Python file that defines `run`.
     pub module: String,
+    /// Packages to install. Without them, the job uses the Python of the node.
+    pub environment: Option<EnvironmentRef>,
     /// Objects given to `run`, in order.
     pub inputs: Vec<String>,
     /// What the job needs. The worker stops a job that uses more memory.
