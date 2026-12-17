@@ -1,0 +1,4 @@
+[workspace]
+members = ["crates/alloy-core", "crates/alloy-python"]
+default-members = ["crates/alloy-core"]
+resolver = "3"

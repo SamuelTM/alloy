@@ -1,2 +1,4 @@
 /specs.md
+/target/
+/.venv/
 __pycache__/

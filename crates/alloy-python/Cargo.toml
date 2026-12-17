@@ -1,0 +1,14 @@
+[package]
+name = "alloy-python"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+name = "alloy"
+crate-type = ["cdylib"]
+
+[dependencies]
+alloy-core = { version = "0.1.0", path = "../alloy-core" }
+pyo3 = { version = "0.30.1", features = ["abi3-py310", "anyhow"] }
+tokio = { version = "1.54.2", features = ["rt-multi-thread", "time"] }
