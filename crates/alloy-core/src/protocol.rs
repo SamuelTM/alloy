@@ -52,6 +52,12 @@ impl Resources {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct WorkRequest {
+    /// Name that the owner gave to the node.
+    pub worker: String,
+    /// Changes every time the worker starts.
+    pub session: String,
+    /// What the worker gives when it is idle.
+    pub limits: Resources,
     /// What the worker can give right now.
     pub free: Resources,
 }
@@ -83,6 +89,8 @@ pub struct Heartbeat {
 pub struct JobResponse {
     pub job_id: String,
     pub attempt: u32,
+    pub worker: String,
+    pub session: String,
     #[serde(flatten)]
     pub outcome: Outcome,
 }
@@ -90,8 +98,18 @@ pub struct JobResponse {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum Outcome {
-    Success { output: String },
-    Failed { reason: FailReason, error: String },
+    Success {
+        output: String,
+    },
+    /// The job is to blame.
+    Failed {
+        reason: FailReason,
+        error: String,
+    },
+    /// The node is to blame. Another one may be able to run the job.
+    Rejected {
+        error: String,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]

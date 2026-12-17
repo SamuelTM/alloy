@@ -18,6 +18,9 @@ use crate::protocol::{
 use crate::queue::{Finished, Job, JobOptions, Output, Queue};
 
 const LEASE_CHECK: Duration = Duration::from_secs(1);
+/// Workers need a moment to show up before warning that none can run a job.
+const STUCK_WARNING_DELAY: Duration = Duration::from_secs(5);
+const STUCK_WARNING_INTERVAL: Duration = Duration::from_secs(60);
 
 /// Connection to the cluster. It hands jobs to the workers that ask for them.
 pub struct Cluster {
@@ -45,6 +48,7 @@ impl Cluster {
         tasks.spawn(collect_results(results, store.clone(), queue.clone()));
         tasks.spawn(renew_leases(heartbeats, queue.clone()));
         tasks.spawn(expire_leases(store.clone(), queue.clone()));
+        tasks.spawn(warn_about_stuck_jobs(queue.clone()));
         tasks.spawn(hand_out_jobs(requests, client, queue.clone()));
         Ok(Arc::new(Self {
             store,
@@ -119,7 +123,7 @@ async fn hand_out_jobs(mut requests: Subscriber, client: Client, queue: Arc<Mute
         let Some(work) = parse::<WorkRequest>(&message.payload) else {
             continue;
         };
-        let request = queue.lock().unwrap().take(&work.free, Instant::now());
+        let request = queue.lock().unwrap().take(&work, Instant::now());
         let body = serde_json::to_vec(&request).expect("job requests are valid JSON");
         if let Err(error) = client.publish(reply, body.into()).await {
             eprintln!("alloy: could not hand out a job: {error}");
@@ -145,12 +149,29 @@ async fn expire_leases(store: ObjectStore, queue: Arc<Mutex<Queue>>) {
     }
 }
 
+/// Jobs that fit nowhere stay in the queue, in case a bigger node joins.
+async fn warn_about_stuck_jobs(queue: Arc<Mutex<Queue>>) {
+    let mut next_warning = None;
+    loop {
+        tokio::time::sleep(LEASE_CHECK).await;
+        let now = Instant::now();
+        let Some(problem) = queue.lock().unwrap().stuck(now) else {
+            next_warning = None;
+            continue;
+        };
+        if now >= *next_warning.get_or_insert(now + STUCK_WARNING_DELAY) {
+            eprintln!("alloy: {problem}");
+            next_warning = Some(now + STUCK_WARNING_INTERVAL);
+        }
+    }
+}
+
 async fn collect_results(mut results: Subscriber, store: ObjectStore, queue: Arc<Mutex<Queue>>) {
     while let Some(message) = results.next().await {
         let Some(response) = parse::<JobResponse>(&message.payload) else {
             continue;
         };
-        let finished = queue.lock().unwrap().finish(response);
+        let finished = queue.lock().unwrap().finish(response, Instant::now());
         if let Some(job) = finished {
             tokio::spawn(deliver(store.clone(), job));
         }

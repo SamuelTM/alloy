@@ -12,13 +12,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use alloy_core::protocol::{
-    FailReason, HEARTBEAT_SUBJECT, Heartbeat, JobRequest, JobResponse, Outcome, RESULT_SUBJECT,
-    Resources, WORK_SUBJECT, WorkRequest, get, open_store, put,
+    HEARTBEAT_SUBJECT, Heartbeat, JobRequest, JobResponse, Outcome, RESULT_SUBJECT, Resources,
+    WORK_SUBJECT, WorkRequest, get, open_store, put,
 };
 use anyhow::{Context, Result};
 use async_nats::Client;
 use async_nats::jetstream::object_store::ObjectStore;
 use tokio::task::JoinSet;
+use uuid::Uuid;
 
 use config::Config;
 use monitor::Monitor;
@@ -27,6 +28,7 @@ const IDLE_WAIT: Duration = Duration::from_millis(500);
 
 struct Worker {
     config: Config,
+    session: String,
     client: Client,
     store: ObjectStore,
     monitor: Monitor,
@@ -55,6 +57,7 @@ async fn main() -> Result<()> {
     println!("{} is waiting for jobs", config.node.name);
     let worker = Worker {
         config,
+        session: Uuid::new_v4().to_string(),
         client,
         store,
         monitor: Monitor::start()?,
@@ -95,7 +98,13 @@ impl Worker {
         if let Ok(available) = monitor::available_mb() {
             free.ram_mb = free.ram_mb.min(available);
         }
-        let body = serde_json::to_vec(&WorkRequest { free }).expect("requests are valid JSON");
+        let request = WorkRequest {
+            worker: self.config.node.name.clone(),
+            session: self.session.clone(),
+            limits: self.config.resources(),
+            free,
+        };
+        let body = serde_json::to_vec(&request).expect("requests are valid JSON");
         let message = self.client.request(WORK_SUBJECT, body.into()).await.ok()?;
         serde_json::from_slice(&message.payload).unwrap_or_else(|error| {
             eprintln!("ignoring an invalid job: {error}");
@@ -110,19 +119,23 @@ impl Worker {
             result = self.run_job(job) => result,
             error = self.send_heartbeats(job) => Err(error),
         };
-        let outcome = result.unwrap_or_else(|error| Outcome::Failed {
-            reason: FailReason::Exception,
-            error: format!("{error:#}"),
+        // Errors from the job itself are part of the outcome. The others are problems
+        // of this node, and the job may run elsewhere.
+        let outcome = result.unwrap_or_else(|error| Outcome::Rejected {
+            error: process::last_chars(&format!("{error:#}"), process::MAX_ERROR_CHARS),
         });
         let status = match &outcome {
             Outcome::Success { .. } => "done".into(),
             Outcome::Failed { reason, .. } => format!("failed ({reason:?})"),
+            Outcome::Rejected { error } => format!("rejected: {error}"),
         };
         println!("{} {status} in {:.1?}", job.job_id, start.elapsed());
 
         let response = JobResponse {
             job_id: job.job_id.clone(),
             attempt: job.attempt,
+            worker: self.config.node.name.clone(),
+            session: self.session.clone(),
             outcome,
         };
         let body = serde_json::to_vec(&response).expect("responses are valid JSON");

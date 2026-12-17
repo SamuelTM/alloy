@@ -33,12 +33,12 @@ def start_worker(tmp_path):
     """Starts workers that are killed at the end of the test."""
     processes = []
 
-    def start(threads=1, ram_mb=1000) -> subprocess.Popen:
+    def start(threads=1, ram_mb=1000, python=sys.executable) -> subprocess.Popen:
         name = f"worker-{len(processes)}"
         path = tmp_path / name / "node-config.toml"
         path.parent.mkdir()
         path.write_text(
-            CONFIG.format(name=name, threads=threads, ram_mb=ram_mb, python=sys.executable)
+            CONFIG.format(name=name, threads=threads, ram_mb=ram_mb, python=python)
         )
         processes.append(subprocess.Popen([WORKER, path]))
         return processes[-1]

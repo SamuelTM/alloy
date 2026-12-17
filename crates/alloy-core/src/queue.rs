@@ -5,10 +5,16 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc;
 
-use crate::protocol::{FailReason, Heartbeat, JobRequest, JobResponse, Outcome, Resources};
+use crate::protocol::{
+    FailReason, Heartbeat, JobRequest, JobResponse, Outcome, Resources, WorkRequest,
+};
 
 /// How many times a job may fail or lose its worker before giving up.
 const MAX_ATTEMPTS: u32 = 3;
+/// How long a worker is not offered a kind of job that it refused.
+const REFUSAL_TIME: Duration = Duration::from_secs(10 * 60);
+/// A worker that has not asked for work for this long is considered gone.
+const WORKER_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Debug)]
 pub struct JobOptions {
@@ -48,6 +54,33 @@ impl Job {
     }
 }
 
+/// Jobs of the same kind are refused together, so that a batch of 1,000 equal
+/// jobs does not cause 1,000 refusals.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct Kind {
+    module: String,
+    resources: Resources,
+}
+
+impl Kind {
+    fn of(request: &JobRequest) -> Self {
+        Self {
+            module: request.module.clone(),
+            resources: request.resources,
+        }
+    }
+}
+
+struct Refusal {
+    until: Instant,
+    message: String,
+}
+
+struct SeenWorker {
+    limits: Resources,
+    at: Instant,
+}
+
 /// A job that left the queue, with its output object or its error.
 pub type Finished = (Job, Result<String, String>);
 
@@ -56,6 +89,10 @@ pub struct Queue {
     jobs: HashMap<String, Job>,
     /// May still list finished jobs. `take` removes them.
     pending: VecDeque<String>,
+    /// Refusals by worker session.
+    refusals: HashMap<(String, Kind), Refusal>,
+    /// Workers by session.
+    workers: HashMap<String, SeenWorker>,
 }
 
 impl Queue {
@@ -64,10 +101,16 @@ impl Queue {
         self.jobs.insert(job.request.job_id.clone(), job);
     }
 
-    /// Picks the first job that fits in `free` and starts its lease.
+    /// Picks the first job that the worker can run now, and starts its lease.
     // shortcut: small jobs can keep a big one waiting forever,
     // reserve nodes for big jobs if that happens in practice.
-    pub fn take(&mut self, free: &Resources, now: Instant) -> Option<JobRequest> {
+    pub fn take(&mut self, work: &WorkRequest, now: Instant) -> Option<JobRequest> {
+        let seen = SeenWorker {
+            limits: work.limits,
+            at: now,
+        };
+        self.workers.insert(work.session.clone(), seen);
+
         // Forget finished jobs, and batches that nobody is reading anymore.
         self.pending.retain(|id| match self.jobs.get(id) {
             Some(job) if job.sender.is_closed() => {
@@ -76,15 +119,56 @@ impl Queue {
             }
             job => job.is_some(),
         });
-        let position = self
-            .pending
-            .iter()
-            .position(|id| self.jobs[id].request.resources.fits(free))?;
+        let position = self.pending.iter().position(|id| {
+            let kind = Kind::of(&self.jobs[id].request);
+            kind.resources.fits(&work.free) && !self.refused(&work.session, &kind, now)
+        })?;
         let id = self.pending.remove(position)?;
         let job = self.jobs.get_mut(&id)?;
         job.request.attempt += 1;
         job.deadline = Some(job.lease_end(now));
         Some(job.request.clone())
+    }
+
+    fn refused(&self, session: &str, kind: &Kind, now: Instant) -> bool {
+        self.refusals
+            .get(&(session.into(), kind.clone()))
+            .is_some_and(|refusal| refusal.until > now)
+    }
+
+    /// Explains why some jobs cannot run on any connected worker, if that is so.
+    pub fn stuck(&mut self, now: Instant) -> Option<String> {
+        self.workers
+            .retain(|_, worker| worker.at + WORKER_TIMEOUT > now);
+        self.refusals.retain(|_, refusal| refusal.until > now);
+
+        let mut stuck: HashMap<Kind, usize> = HashMap::new();
+        for job in self.pending.iter().filter_map(|id| self.jobs.get(id)) {
+            *stuck.entry(Kind::of(&job.request)).or_default() += 1;
+        }
+        stuck.retain(|kind, _| {
+            !self.workers.iter().any(|(session, worker)| {
+                kind.resources.fits(&worker.limits) && !self.refused(session, kind, now)
+            })
+        });
+
+        let (kind, _) = stuck.iter().next()?;
+        let count: usize = stuck.values().sum();
+        let Resources {
+            threads,
+            ram_mb,
+            disk_mb,
+        } = kind.resources;
+        let mut text = format!(
+            "{count} jobs waiting, NO_ELIGIBLE_WORKER: {} workers connected, none can run a job \
+             that needs {threads} threads, {ram_mb} MB of RAM and {disk_mb} MB of disk",
+            self.workers.len()
+        );
+        let refusal = self.refusals.iter().find(|((_, other), _)| other == kind);
+        if let Some((_, refusal)) = refusal {
+            text += &format!(". Refused by {}", refusal.message);
+        }
+        Some(text)
     }
 
     pub fn renew(&mut self, heartbeat: &Heartbeat, now: Instant) {
@@ -97,7 +181,7 @@ impl Queue {
     }
 
     /// Records a response. Returns the job if it is over.
-    pub fn finish(&mut self, response: JobResponse) -> Option<Finished> {
+    pub fn finish(&mut self, response: JobResponse, now: Instant) -> Option<Finished> {
         // Unknown jobs are duplicates or belong to another master.
         let job = self.jobs.get(&response.job_id)?;
         match response.outcome {
@@ -116,6 +200,19 @@ impl Queue {
                     return Some((job, Err(format!("failed: {error}"))));
                 }
                 self.fail(&response.job_id, error)
+            }
+            Outcome::Rejected { error } => {
+                let kind = Kind::of(&job.request);
+                let refusal = Refusal {
+                    until: now + REFUSAL_TIME,
+                    message: format!("{}: {error}", response.worker),
+                };
+                let current = job.request.attempt == response.attempt && job.deadline.is_some();
+                self.refusals.insert((response.session, kind), refusal);
+                if current {
+                    self.put_back(&response.job_id);
+                }
+                None
             }
         }
     }
@@ -136,14 +233,20 @@ impl Queue {
     fn fail(&mut self, id: &str, error: String) -> Option<Finished> {
         let job = self.jobs.get_mut(id)?;
         job.failures += 1;
-        job.deadline = None;
         if job.failures < MAX_ATTEMPTS {
-            self.pending.push_front(id.into());
+            self.put_back(id);
             return None;
         }
         let job = self.jobs.remove(id)?;
         let error = format!("failed {MAX_ATTEMPTS} times, last error: {error}");
         Some((job, Err(error)))
+    }
+
+    fn put_back(&mut self, id: &str) {
+        if let Some(job) = self.jobs.get_mut(id) {
+            job.deadline = None;
+            self.pending.push_front(id.into());
+        }
     }
 }
 
@@ -174,10 +277,21 @@ mod tests {
         (queue, receiver)
     }
 
+    fn worker(session: &str, free: Resources) -> WorkRequest {
+        WorkRequest {
+            worker: session.into(),
+            session: session.into(),
+            limits: free,
+            free,
+        }
+    }
+
     fn response(attempt: u32, outcome: Outcome) -> JobResponse {
         JobResponse {
             job_id: "a".into(),
             attempt,
+            worker: "first".into(),
+            session: "first".into(),
             outcome,
         }
     }
@@ -197,15 +311,32 @@ mod tests {
     fn lost_job_goes_to_another_worker_and_finishes_once() {
         let (mut queue, _receiver) = queue_with_job();
         let start = Instant::now();
-        assert_eq!(queue.take(&NEEDED, start).unwrap().attempt, 1);
-        assert!(queue.take(&NEEDED, start).is_none());
+        assert_eq!(
+            queue.take(&worker("first", NEEDED), start).unwrap().attempt,
+            1
+        );
+        assert!(queue.take(&worker("first", NEEDED), start).is_none());
 
         assert!(queue.expire(start + LEASE).is_empty());
-        assert_eq!(queue.take(&NEEDED, start + LEASE).unwrap().attempt, 2);
+        assert_eq!(
+            queue
+                .take(&worker("first", NEEDED), start + LEASE)
+                .unwrap()
+                .attempt,
+            2
+        );
 
         // The first worker was only slow. Its result counts, the second does not.
-        assert!(queue.finish(response(1, success())).is_some());
-        assert!(queue.finish(response(2, success())).is_none());
+        assert!(
+            queue
+                .finish(response(1, success()), Instant::now())
+                .is_some()
+        );
+        assert!(
+            queue
+                .finish(response(2, success()), Instant::now())
+                .is_none()
+        );
     }
 
     #[test]
@@ -217,33 +348,70 @@ mod tests {
             ram_mb: 99,
             disk_mb: 9999,
         };
-        assert!(queue.take(&little_ram, now).is_none());
-        assert!(queue.take(&NEEDED, now).is_some());
+        assert!(queue.take(&worker("first", little_ram), now).is_none());
+        assert!(queue.take(&worker("first", NEEDED), now).is_some());
+    }
+
+    #[test]
+    fn refused_job_goes_to_another_worker_without_using_an_attempt() {
+        let (mut queue, _receiver) = queue_with_job();
+        let now = Instant::now();
+        let (first, second) = (worker("first", NEEDED), worker("second", NEEDED));
+        for attempt in 1..=MAX_ATTEMPTS + 1 {
+            let later = now + REFUSAL_TIME * (attempt - 1);
+            assert!(queue.take(&first, later).is_some());
+            let rejected = Outcome::Rejected {
+                error: "no python".into(),
+            };
+            assert!(queue.finish(response(attempt, rejected), later).is_none());
+            assert!(queue.take(&first, later).is_none());
+        }
+        let later = now + REFUSAL_TIME * MAX_ATTEMPTS;
+        assert!(queue.stuck(later).unwrap().contains("no python"));
+        assert!(queue.take(&second, later).is_some());
+        assert!(queue.stuck(later).is_none());
+    }
+
+    #[test]
+    fn reports_jobs_that_no_worker_can_run() {
+        let (mut queue, _receiver) = queue_with_job();
+        let now = Instant::now();
+        assert!(queue.stuck(now).unwrap().contains("0 workers"));
+        // A busy worker will have room later.
+        let mut busy = worker("first", NEEDED);
+        busy.free = Resources::default();
+        queue.take(&busy, now);
+        assert!(queue.stuck(now).is_none());
+        assert!(queue.stuck(now + WORKER_TIMEOUT).is_some());
     }
 
     #[test]
     fn exceeding_the_declared_resources_is_final() {
         let (mut queue, _receiver) = queue_with_job();
-        queue.take(&NEEDED, Instant::now());
+        queue.take(&worker("first", NEEDED), Instant::now());
         let outcome = Outcome::Failed {
             reason: FailReason::ResourceLimitExceeded,
             error: String::new(),
         };
-        assert!(queue.finish(response(1, outcome)).is_some());
+        assert!(queue.finish(response(1, outcome), Instant::now()).is_some());
     }
 
     #[test]
     fn heartbeat_keeps_the_job() {
         let (mut queue, _receiver) = queue_with_job();
         let start = Instant::now();
-        queue.take(&NEEDED, start);
+        queue.take(&worker("first", NEEDED), start);
         let heartbeat = Heartbeat {
             job_id: "a".into(),
             attempt: 1,
         };
         queue.renew(&heartbeat, start + LEASE / 2);
         queue.expire(start + LEASE);
-        assert!(queue.take(&NEEDED, start + LEASE).is_none());
+        assert!(
+            queue
+                .take(&worker("first", NEEDED), start + LEASE)
+                .is_none()
+        );
     }
 
     #[test]
@@ -251,13 +419,23 @@ mod tests {
         let (mut queue, _receiver) = queue_with_job();
         let now = Instant::now();
         for attempt in 1..MAX_ATTEMPTS {
-            queue.take(&NEEDED, now);
-            assert!(queue.finish(response(attempt, failure())).is_none());
+            queue.take(&worker("first", NEEDED), now);
+            assert!(
+                queue
+                    .finish(response(attempt, failure()), Instant::now())
+                    .is_none()
+            );
         }
-        queue.take(&NEEDED, now);
+        queue.take(&worker("first", NEEDED), now);
         // A late failure of an old attempt does not count.
-        assert!(queue.finish(response(1, failure())).is_none());
-        let (_, result) = queue.finish(response(MAX_ATTEMPTS, failure())).unwrap();
+        assert!(
+            queue
+                .finish(response(1, failure()), Instant::now())
+                .is_none()
+        );
+        let (_, result) = queue
+            .finish(response(MAX_ATTEMPTS, failure()), Instant::now())
+            .unwrap();
         assert!(result.unwrap_err().contains("boom"));
     }
 }

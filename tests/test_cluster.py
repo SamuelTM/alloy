@@ -162,3 +162,24 @@ def test_two_workers_cannot_share_a_folder(start_worker):
     wait_until((config.parent / "alloy-data/jobs").exists)
     second = subprocess.run([first.args[0], config], capture_output=True, text=True)
     assert "another worker is using" in second.stderr
+
+
+def test_refused_jobs_wait_for_a_node_that_can_run_them(
+    start_worker, cluster, module, capfd
+):
+    start_worker(python="/missing/python")
+    batch = cluster.map(module(ECHO), [b"a", b"b"])
+
+    errors = ""
+
+    def warned() -> bool:
+        nonlocal errors
+        errors += capfd.readouterr().err
+        return "NO_ELIGIBLE_WORKER" in errors
+
+    wait_until(warned)
+    assert "2 jobs waiting" in errors
+    assert "could not start /missing/python" in errors
+
+    start_worker()
+    assert list(batch) == [b"a", b"b"]

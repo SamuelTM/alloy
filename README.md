@@ -45,6 +45,9 @@ Each job declares what it needs, and only goes to machines with that much to
 spare. A job that uses more memory than it declared is stopped. Threads and disk
 are trusted: the worker reserves them, but does not measure them.
 
+If a machine cannot run a job, the job goes to another one. If none can, the job
+waits and alloy says why.
+
 ## Test
 
 ```bash

@@ -13,7 +13,7 @@ use crate::config::Priority;
 use crate::monitor::Monitor;
 
 /// Keeps error messages well below the NATS message limit.
-const MAX_ERROR_CHARS: usize = 8_000;
+pub const MAX_ERROR_CHARS: usize = 8_000;
 
 /// Common numeric libraries read their thread count from these.
 const THREAD_VARIABLES: [&str; 5] = [
