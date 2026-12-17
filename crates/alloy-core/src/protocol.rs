@@ -30,6 +30,9 @@ pub const HEARTBEAT_SUBJECT: &str = "alloy.heartbeat";
 pub struct Resources {
     pub threads: u32,
     pub ram_mb: u64,
+    /// Memory of the GPU. Workers older than this field do not send it.
+    #[serde(default)]
+    pub vram_mb: u64,
     pub disk_mb: u64,
 }
 
@@ -37,6 +40,7 @@ impl Resources {
     pub fn fits(&self, offer: &Resources) -> bool {
         self.threads <= offer.threads
             && self.ram_mb <= offer.ram_mb
+            && self.vram_mb <= offer.vram_mb
             && self.disk_mb <= offer.disk_mb
     }
 
@@ -44,6 +48,7 @@ impl Resources {
         Resources {
             threads: self.threads + other.threads,
             ram_mb: self.ram_mb + other.ram_mb,
+            vram_mb: self.vram_mb + other.vram_mb,
             disk_mb: self.disk_mb + other.disk_mb,
         }
     }
@@ -52,6 +57,7 @@ impl Resources {
         Resources {
             threads: self.threads.saturating_sub(used.threads),
             ram_mb: self.ram_mb.saturating_sub(used.ram_mb),
+            vram_mb: self.vram_mb.saturating_sub(used.vram_mb),
             disk_mb: self.disk_mb.saturating_sub(used.disk_mb),
         }
     }

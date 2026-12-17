@@ -56,6 +56,9 @@ max_mb = {ram_mb}
 [limits.storage]
 max_mb = 1000
 
+[limits.gpu]
+max_vram_mb = {vram_mb}
+
 [engines.native]
 enabled = true
 python = '{python}'
@@ -71,6 +74,7 @@ def start_worker(tmp_path):
     def start(
         threads=1,
         ram_mb=1000,
+        vram_mb=0,
         python=sys.executable,
         allow_install=False,
         output=None,
@@ -83,6 +87,7 @@ def start_worker(tmp_path):
                 name=name,
                 threads=threads,
                 ram_mb=ram_mb,
+                vram_mb=vram_mb,
                 python=python,
                 allow_install=str(allow_install).lower(),
             )

@@ -35,6 +35,9 @@ fn default_data_dir() -> PathBuf {
 pub struct Limits {
     pub cpu: Cpu,
     pub ram: Megabytes,
+    /// Without it, the GPU is not given, and jobs do not see it.
+    #[serde(default)]
+    pub gpu: Gpu,
     pub storage: Megabytes,
 }
 
@@ -52,6 +55,12 @@ pub enum Priority {
     #[default]
     Low,
     Normal,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Gpu {
+    pub max_vram_mb: u64,
 }
 
 #[derive(Deserialize)]
@@ -114,6 +123,7 @@ impl Config {
         Resources {
             threads: self.limits.cpu.max_threads,
             ram_mb: self.limits.ram.max_mb,
+            vram_mb: self.limits.gpu.max_vram_mb,
             disk_mb: self.limits.storage.max_mb,
         }
     }

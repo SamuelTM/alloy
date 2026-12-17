@@ -24,6 +24,9 @@ const THREAD_VARIABLES: [&str; 5] = [
     "NUMEXPR_NUM_THREADS",
 ];
 
+/// CUDA and ROCm only show the GPUs listed here, and -1 is none of them.
+const GPU_VARIABLES: [&str; 2] = ["CUDA_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES"];
+
 /// Runs inside the job folder, so `job_module` is the file sent by the user.
 ///
 /// The worker holds the other end of stdin. It closes when the worker dies, for
@@ -79,6 +82,11 @@ pub async fn run(
         .stderr(log)
         .envs(THREAD_VARIABLES.map(|name| (name, job.resources.threads.to_string())))
         .kill_on_drop(true);
+    // Libraries use any GPU they find, even one that the owner did not give.
+    // shortcut: Apple GPUs stay visible, since there is no variable to hide them.
+    if job.resources.vram_mb == 0 {
+        command.envs(GPU_VARIABLES.map(|name| (name, "-1")));
+    }
     #[cfg(unix)]
     command.process_group(0);
     if priority == Priority::Low {

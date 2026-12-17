@@ -175,11 +175,12 @@ impl Queue {
         let Resources {
             threads,
             ram_mb,
+            vram_mb,
             disk_mb,
         } = kind.resources;
         let mut text = format!(
             "{count} jobs waiting, NO_ELIGIBLE_WORKER: {} workers connected, none can run a job \
-             that needs {threads} threads, {ram_mb} MB of RAM and {disk_mb} MB of disk",
+             that needs {threads} threads, {ram_mb} MB of RAM, {vram_mb} MB of GPU memory and {disk_mb} MB of disk",
             self.workers.len()
         );
         if kind.environment.is_some() {
@@ -280,6 +281,7 @@ mod tests {
     const NEEDED: Resources = Resources {
         threads: 1,
         ram_mb: 100,
+        vram_mb: 0,
         disk_mb: 100,
     };
 
@@ -370,6 +372,7 @@ mod tests {
         let little_ram = Resources {
             threads: 8,
             ram_mb: 99,
+            vram_mb: 9999,
             disk_mb: 9999,
         };
         assert!(queue.take(&worker("first", little_ram), now).is_none());
@@ -407,6 +410,26 @@ mod tests {
         queue.take(&busy, now);
         assert!(queue.stuck(now).is_none());
         assert!(queue.stuck(now + WORKER_TIMEOUT).is_some());
+    }
+
+    #[test]
+    fn gpu_job_only_goes_to_nodes_that_give_a_gpu() {
+        let (mut queue, _receiver) = queue_with_job();
+        let now = Instant::now();
+        let resources = &mut queue.jobs.get_mut("a").unwrap().request.resources;
+        resources.vram_mb = 4000;
+        let with_gpu = Resources {
+            vram_mb: 4000,
+            ..NEEDED
+        };
+        assert!(queue.take(&worker("first", NEEDED), now).is_none());
+        assert!(queue.take(&worker("second", with_gpu), now).is_some());
+    }
+
+    #[test]
+    fn offers_of_older_workers_have_no_gpu() {
+        let offer = r#"{"threads": 1, "ram_mb": 100, "disk_mb": 100}"#;
+        assert_eq!(serde_json::from_str::<Resources>(offer).unwrap(), NEEDED);
     }
 
     #[test]

@@ -103,8 +103,12 @@ yourself.
 ## Good to know
 
 **Say what each job needs.** `threads`, `ram_mb` and `disk_mb` decide which
-machines can take it. A job that goes over its memory is stopped. Threads and disk
-are only reserved, so be honest about them.
+machines can take it. A job that goes over its memory is stopped. The rest is only
+reserved, so be honest about it.
+
+**Use a GPU.** A machine gives its GPU when its settings have a `[limits.gpu]`
+section. Ask for one with `vram_mb=4000`, and alloy sends the job to a machine with
+that much GPU memory free. Other jobs do not see NVIDIA and AMD cards.
 
 **Use packages.** Pass `env="pyproject.toml"` from a uv project that has a
 `uv.lock`. Each machine installs those exact versions once, away from its own Python.

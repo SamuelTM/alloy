@@ -44,11 +44,12 @@ impl Cluster {
     /// its `uv.lock` in an isolated environment.
     /// `threads`, `ram_mb` and `disk_mb` are what each job needs. It only goes to
     /// nodes with that much to spare, and fails if it uses more memory.
+    /// `vram_mb` is GPU memory. Jobs that do not ask for it do not see the GPU.
     /// A job that fails, takes longer than `timeout_s` or loses its worker for
     /// `lease_s` is tried again, up to 3 times in total.
     /// With `resume`, outputs are kept for a week, and jobs with the same module,
     /// packages and input are not run again. Use it to continue after a crash.
-    #[pyo3(signature = (module, inputs, *, env = None, threads = 1, ram_mb = 512, disk_mb = 100, timeout_s = 3600.0, lease_s = 30.0, resume = false))]
+    #[pyo3(signature = (module, inputs, *, env = None, threads = 1, ram_mb = 512, vram_mb = 0, disk_mb = 100, timeout_s = 3600.0, lease_s = 30.0, resume = false))]
     #[allow(clippy::too_many_arguments)]
     fn map(
         &self,
@@ -58,6 +59,7 @@ impl Cluster {
         env: Option<PathBuf>,
         threads: u32,
         ram_mb: u64,
+        vram_mb: u64,
         disk_mb: u64,
         timeout_s: f64,
         lease_s: f64,
@@ -76,6 +78,7 @@ impl Cluster {
             resources: Resources {
                 threads,
                 ram_mb,
+                vram_mb,
                 disk_mb,
             },
             timeout: seconds("timeout_s", timeout_s)?,

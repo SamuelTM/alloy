@@ -11,6 +11,11 @@ priority = "low"  # "low" gives way to your own programs, or "normal"
 [limits.ram]
 max_mb = 2048     # Sum of the memory of all running jobs
 
+# Uncomment to give the GPU. Jobs that do not ask for GPU memory cannot see an
+# NVIDIA or AMD GPU, so leave this out if yours is too old or too slow.
+# [limits.gpu]
+# max_vram_mb = 8000  # Sum of the GPU memory of all running jobs
+
 [limits.storage]
 max_mb = 10000    # Sum of the disk space of all running jobs and environments
 

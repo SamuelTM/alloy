@@ -147,6 +147,24 @@ def test_job_goes_to_the_node_where_it_fits(start_worker, cluster, module):
     assert set(outputs) == {str(big.pid).encode()}
 
 
+def test_only_jobs_that_ask_for_the_gpu_see_it(
+    start_worker, cluster, module, monkeypatch
+):
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0")
+    start_worker()
+    with_gpu = start_worker(vram_mb=8000)
+    source = """
+import os
+def run(inputs):
+    return f"{os.getppid()} {os.environ['CUDA_VISIBLE_DEVICES']}".encode()
+"""
+    outputs = set(cluster.map(module(source), [b""] * 5, vram_mb=4000))
+    assert outputs == {f"{with_gpu.pid} 0".encode()}
+
+    outputs = cluster.map(module(source), [b""] * 5)
+    assert {output.split()[1] for output in outputs} == {b"-1"}
+
+
 def test_job_cannot_use_more_memory_than_declared(start_worker, cluster, module):
     start_worker()
     # The memory belongs to a child process, which counts too.

@@ -5,3 +5,4 @@ __pycache__/
 /cluster/
 /mandelbrot.png
 /dist/
+.DS_Store
