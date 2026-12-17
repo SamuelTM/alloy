@@ -1,4 +1,4 @@
-"""Needs NATS running, the worker built, uv and internet access. See the README."""
+"""Needs Docker, the worker built, uv and internet access. See the README."""
 
 import re
 import subprocess
@@ -42,7 +42,7 @@ def test_packages_are_installed_once_in_an_isolated_environment(
     version, prefix = outputs[0].decode().split(" ", 1)
     assert version == "2.1.0"
     assert prefix.startswith(str(installer.args[1].parent.resolve()))
-    assert capfd.readouterr().out.count("creating environment") == 1
+    assert capfd.readouterr().err.count("creating environment") == 1
 
 
 def test_failed_installation_is_refused_with_the_error(

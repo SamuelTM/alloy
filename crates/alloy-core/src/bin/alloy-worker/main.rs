@@ -13,6 +13,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use alloy_core::access;
+use alloy_core::log::log;
 use alloy_core::protocol::{
     HEARTBEAT_SUBJECT, Heartbeat, JobRequest, JobResponse, Outcome, RESULT_SUBJECT, Resources,
     Stores, WORK_SUBJECT, WorkRequest, get, put,
@@ -68,7 +69,7 @@ async fn main() -> Result<()> {
     )?;
 
     let client = access::connect(&config.folder).await?;
-    println!("{} is waiting for jobs", config.node.name);
+    log(format!("{} is waiting for jobs", config.node.name));
     // They do not exist until the first master connects.
     let stores = loop {
         match Stores::open(&client).await {
@@ -130,7 +131,7 @@ impl Worker {
         let body = serde_json::to_vec(&request).expect("requests are valid JSON");
         let message = self.client.request(WORK_SUBJECT, body.into()).await.ok()?;
         serde_json::from_slice(&message.payload).unwrap_or_else(|error| {
-            eprintln!("ignoring an invalid job: {error}");
+            log(format!("ignoring an invalid job: {error}"));
             None
         })
     }
@@ -152,7 +153,11 @@ impl Worker {
             Outcome::Failed { reason, .. } => format!("failed ({reason:?})"),
             Outcome::Rejected { error } => format!("rejected: {error}"),
         };
-        println!("{} {status} in {:.1?}", job.job_id, start.elapsed());
+        log(format!(
+            "{} {status} in {:.1?}",
+            job.job_id,
+            start.elapsed()
+        ));
 
         let response = JobResponse {
             job_id: job.job_id.clone(),
@@ -164,7 +169,7 @@ impl Worker {
         let body = serde_json::to_vec(&response).expect("responses are valid JSON");
         if let Err(error) = self.client.publish(RESULT_SUBJECT, body.into()).await {
             // The lease will end, and the job will run again somewhere.
-            eprintln!("could not report {}: {error}", job.job_id);
+            log(format!("could not report {}: {error}", job.job_id));
         }
     }
 

@@ -1,6 +1,7 @@
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -9,8 +10,37 @@ import pytest
 
 ROOT = Path(__file__).parent.parent
 WORKER = ROOT / "target/debug/alloy-worker"
-MASTER_ACCESS = ROOT / "cluster/master"
-WORKER_ACCESS = ROOT / "cluster/worker"
+SETUP = ROOT / "target/debug/alloy-setup"
+
+# The tests have their own cluster, so that real workers do not take their jobs.
+PORT = 14222
+FOLDER = Path(tempfile.mkdtemp(prefix="alloy-tests-")).resolve()
+MASTER_ACCESS = FOLDER / "cluster/master"
+WORKER_ACCESS = FOLDER / "cluster/worker"
+
+
+@pytest.fixture(scope="session", autouse=True)
+def server():
+    subprocess.run([SETUP, "localhost"], cwd=FOLDER, check=True)
+    for access in MASTER_ACCESS, WORKER_ACCESS:
+        path = access / "cluster.toml"
+        path.write_text(path.read_text().replace(":4222", f":{PORT}"))
+    command = ["docker", "run", "--rm", "--detach"]
+    command += ["--publish", f"127.0.0.1:{PORT}:4222"]
+    command += ["--volume", f"{FOLDER}/cluster/server:/etc/alloy:ro"]
+    command += ["nats:2", "--config", "/etc/alloy/nats.conf"]
+    container = subprocess.check_output(command, text=True).strip()
+    try:
+        for _ in range(50):
+            try:
+                alloy.connect(MASTER_ACCESS)
+                break
+            except RuntimeError:
+                time.sleep(0.2)
+        yield
+    finally:
+        subprocess.run(["docker", "kill", container], stdout=subprocess.DEVNULL)
+        shutil.rmtree(FOLDER)
 
 
 CONFIG = """
@@ -39,7 +69,11 @@ def start_worker(tmp_path):
     processes = []
 
     def start(
-        threads=1, ram_mb=1000, python=sys.executable, allow_install=False
+        threads=1,
+        ram_mb=1000,
+        python=sys.executable,
+        allow_install=False,
+        output=None,
     ) -> subprocess.Popen:
         name = f"worker-{len(processes)}"
         path = tmp_path / name / "node-config.toml"
@@ -53,7 +87,7 @@ def start_worker(tmp_path):
                 allow_install=str(allow_install).lower(),
             )
         )
-        processes.append(subprocess.Popen([WORKER, path]))
+        processes.append(subprocess.Popen([WORKER, path], stdout=output, stderr=output))
         return processes[-1]
 
     yield start

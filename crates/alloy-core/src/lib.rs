@@ -2,6 +2,7 @@
 
 pub mod access;
 pub mod environment;
+pub mod log;
 mod master;
 pub mod protocol;
 mod queue;

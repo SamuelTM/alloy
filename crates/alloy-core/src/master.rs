@@ -3,6 +3,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::log::log;
 use anyhow::{Context, Result, anyhow};
 use async_nats::{Client, Subscriber};
 use futures_util::StreamExt;
@@ -156,7 +157,7 @@ async fn hand_out_jobs(mut requests: Subscriber, client: Client, queue: Arc<Mute
         let request = queue.lock().unwrap().take(&work, Instant::now());
         let body = serde_json::to_vec(&request).expect("job requests are valid JSON");
         if let Err(error) = client.publish(reply, body.into()).await {
-            eprintln!("alloy: could not hand out a job: {error}");
+            log(format!("alloy: could not hand out a job: {error}"));
         }
     }
 }
@@ -190,7 +191,7 @@ async fn warn_about_stuck_jobs(queue: Arc<Mutex<Queue>>) {
             continue;
         };
         if now >= *next_warning.get_or_insert(now + STUCK_WARNING_DELAY) {
-            eprintln!("alloy: {problem}");
+            log(format!("alloy: {problem}"));
             next_warning = Some(now + STUCK_WARNING_INTERVAL);
         }
     }
@@ -222,10 +223,10 @@ async fn deliver(stores: Stores, (job, result): Finished) {
     if let (Some(name), Ok(data)) = (&job.save_as, &output)
         && let Err(error) = put(&stores.jobs, name, data).await
     {
-        eprintln!(
+        log(format!(
             "alloy: could not save the output of job {}: {error}",
             job.index
-        );
+        ));
     }
     // The receiver is gone if the caller stopped reading the batch.
     let _ = job.sender.send((job.index, output));
@@ -236,6 +237,6 @@ async fn deliver(stores: Stores, (job, result): Finished) {
 
 fn parse<T: DeserializeOwned>(payload: &[u8]) -> Option<T> {
     serde_json::from_slice(payload)
-        .inspect_err(|error| eprintln!("alloy: ignoring an invalid message: {error}"))
+        .inspect_err(|error| log(format!("alloy: ignoring an invalid message: {error}")))
         .ok()
 }

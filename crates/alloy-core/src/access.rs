@@ -2,6 +2,7 @@
 
 use std::path::Path;
 
+use crate::log::log;
 use anyhow::{Context, Result};
 use async_nats::{Client, ConnectOptions, Event};
 use serde::{Deserialize, Serialize};
@@ -35,7 +36,7 @@ pub async fn connect(folder: &Path) -> Result<Client> {
         .event_callback(|event| async move {
             match event {
                 Event::Connected | Event::Closed => {}
-                event => eprintln!("alloy: {event}"),
+                event => log(format!("alloy: {event}")),
             }
         })
         .connect(&access.url)

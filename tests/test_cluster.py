@@ -1,8 +1,10 @@
-"""Needs NATS running and the worker built. See the README."""
+"""Needs Docker and the worker built. See the README."""
 
 import os
+import pty
 import subprocess
 import sys
+import termios
 import time
 
 import pytest
@@ -216,3 +218,14 @@ os.kill(os.getpid(), 9)
     assert len(log.read_text().splitlines()) == total
     assert list(cluster.map(path, inputs)) == inputs
     assert len(log.read_text().splitlines()) == total + 6
+
+
+def test_paused_terminal_does_not_stop_the_worker(start_worker, cluster, module):
+    # Selecting text in a Windows console pauses the program the same way.
+    controller, terminal = pty.openpty()
+    termios.tcflow(terminal, termios.TCOOFF)
+    start_worker(threads=4, output=terminal)
+    inputs = [b"%d" % i for i in range(40)]
+    assert list(cluster.map(module(ECHO), inputs, ram_mb=100)) == inputs
+    os.close(terminal)
+    os.close(controller)

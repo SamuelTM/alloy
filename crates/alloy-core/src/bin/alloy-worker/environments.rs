@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use alloy_core::environment::unpack;
+use alloy_core::log::log;
 use anyhow::{Context, Result, bail, ensure};
 use tokio::process::Command;
 use uuid::Uuid;
@@ -94,7 +95,7 @@ impl Environments {
         std::fs::create_dir(folder)?;
         unpack(bundle, hash, folder)?;
 
-        println!("creating environment {hash}");
+        log(format!("creating environment {hash}"));
         let mut command = Command::new("uv");
         command
             .args(["sync", "--frozen", "--no-dev", "--no-install-project"])

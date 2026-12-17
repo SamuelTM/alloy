@@ -1,5 +1,5 @@
 #!/bin/sh
-# Runs every check. Needs NATS running. See the README.
+# Runs every check. Needs Docker and uv. See the README.
 set -e
 cd "$(dirname "$0")"
 export PYTHONDONTWRITEBYTECODE=1
