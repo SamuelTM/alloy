@@ -52,6 +52,14 @@ Without `--cluster`, it uses only the cores of this machine, for comparison.
 3. Copy the folder `cluster/worker` to each machine over a safe channel, edit its
    `node-config.toml`, and start `alloy-worker` there.
 
+On Linux, the worker can also run in a container, which keeps jobs away from the
+files of the machine:
+
+```bash
+docker build -t alloy-worker .
+docker run -d --name alloy-worker -v "$PWD/cluster/worker:/alloy" alloy-worker
+```
+
 Keep `cluster/master` on the main machine. Whoever has it can run code on every
 worker. Workers share one key, which cannot send jobs.
 
