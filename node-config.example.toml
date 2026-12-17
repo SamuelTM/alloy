@@ -17,7 +17,7 @@ max_mb = 10000    # Sum of the disk space of all running jobs and environments
 [engines.native]
 enabled = false           # Set to true to run Python jobs. NO SANDBOX: they can read
                           # and change your files. Only for machines you own
-# python = "python3"       # Used by jobs that bring no packages
+# python = "python3"       # Used by jobs that bring no packages ("python" on Windows)
 allow_install = false     # Lets jobs install packages in isolated environments
                           # (needs uv: https://docs.astral.sh/uv)
 install_timeout_s = 900

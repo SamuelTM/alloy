@@ -60,6 +60,16 @@ docker build -t alloy-worker .
 docker run -d --name alloy-worker -v "$PWD/cluster/worker:/alloy" alloy-worker
 ```
 
+To build the Windows worker from another system, with Docker:
+
+```bash
+docker run --rm -v "$PWD:/src:ro" -v "$PWD/dist:/out" -e CARGO_TARGET_DIR=/tmp/target -w /src rust:1-slim-trixie sh -c '
+  apt-get update && apt-get install -y gcc-mingw-w64-x86-64 &&
+  rustup target add x86_64-pc-windows-gnu &&
+  cargo build --locked --release --target x86_64-pc-windows-gnu --bin alloy-worker &&
+  cp /tmp/target/x86_64-pc-windows-gnu/release/alloy-worker.exe /out/'
+```
+
 Keep `cluster/master` on the main machine. Whoever has it can run code on every
 worker. Workers share one key, which cannot send jobs.
 

@@ -85,7 +85,8 @@ fn default_install_timeout() -> u64 {
 }
 
 fn default_python() -> PathBuf {
-    "python3".into()
+    // Windows has no python3, only a shortcut to the Microsoft Store.
+    if cfg!(windows) { "python" } else { "python3" }.into()
 }
 
 impl Config {

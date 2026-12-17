@@ -27,12 +27,17 @@ const THREAD_VARIABLES: [&str; 5] = [
 /// Runs inside the job folder, so `job_module` is the file sent by the user.
 ///
 /// The worker holds the other end of stdin. It closes when the worker dies, for
-/// any reason, and the job must not outlive it.
+/// any reason, and the job must not outlive it. The pipe moves away from stdin
+/// because on Windows some libraries, like numpy, hang if another thread is
+/// reading stdin.
 const RUNNER: &str = "
 import os, sys, threading
 
+worker = os.dup(0)
+os.dup2(os.open(os.devnull, os.O_RDONLY), 0)
+
 def exit_with_worker():
-    os.read(0, 1)
+    os.read(worker, 1)
     if hasattr(os, 'killpg'):
         os.killpg(0, 9)
     os._exit(1)
