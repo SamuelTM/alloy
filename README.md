@@ -56,6 +56,12 @@ Isolated means separate packages. It is not a sandbox.
 .venv/bin/python examples/mandelbrot/demo.py
 ```
 
+### Long batches
+
+If your script may stop halfway, pass `resume=True` and run it again: jobs that
+already finished return their saved output. Outputs are kept for a week. Use it
+only when equal inputs give equally good outputs.
+
 ### When a machine cannot run a job
 
 If a machine cannot run a job, the job goes to another one. If none can, the job

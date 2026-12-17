@@ -19,6 +19,8 @@ const WORKER_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Debug)]
 pub struct JobOptions {
+    /// Reuse the outputs of equal jobs, and store outputs for later batches.
+    pub resume: bool,
     pub environment: Option<Environment>,
     pub resources: Resources,
     pub timeout: Duration,
@@ -31,6 +33,8 @@ pub struct Job {
     pub request: JobRequest,
     pub index: usize,
     pub sender: mpsc::UnboundedSender<(usize, Output)>,
+    /// Object where the output is kept for later batches.
+    pub save_as: Option<String>,
     failures: u32,
     /// When the current worker is considered lost. `None` while pending.
     deadline: Option<Instant>,
@@ -41,11 +45,13 @@ impl Job {
         request: JobRequest,
         index: usize,
         sender: mpsc::UnboundedSender<(usize, Output)>,
+        save_as: Option<String>,
     ) -> Self {
         Self {
             request,
             index,
             sender,
+            save_as,
             failures: 0,
             deadline: None,
         }
@@ -290,7 +296,7 @@ mod tests {
             lease_ms: LEASE.as_millis() as u64,
         };
         let mut queue = Queue::default();
-        queue.push(Job::new(request, 0, sender));
+        queue.push(Job::new(request, 0, sender, None));
         (queue, receiver)
     }
 

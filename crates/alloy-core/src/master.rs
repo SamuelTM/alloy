@@ -11,6 +11,7 @@ use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use uuid::Uuid;
 
+use crate::environment::hash;
 use crate::protocol::{
     EnvironmentRef, HEARTBEAT_SUBJECT, Heartbeat, JobRequest, JobResponse, RESULT_SUBJECT,
     WORK_SUBJECT, WorkRequest, get, open_store, put,
@@ -77,6 +78,15 @@ impl Cluster {
 
         let (sender, receiver) = mpsc::unbounded_channel();
         for (index, input) in inputs.iter().enumerate() {
+            let save_as = options
+                .resume
+                .then(|| saved_name(module, &environment, input));
+            if let Some(name) = &save_as
+                && let Ok(output) = get(&self.store, name).await
+            {
+                let _ = sender.send((index, Ok(output)));
+                continue;
+            }
             let job_id = Uuid::new_v4().to_string();
             let input_name = format!("{job_id}/input");
             put(&self.store, &input_name, input).await?;
@@ -90,7 +100,7 @@ impl Cluster {
                 timeout_ms: options.timeout.as_millis() as u64,
                 lease_ms: options.lease.as_millis() as u64,
             };
-            let job = Job::new(request, index, sender.clone());
+            let job = Job::new(request, index, sender.clone(), save_as);
             self.queue.lock().unwrap().push(job);
         }
         Ok(Batch {
@@ -100,6 +110,13 @@ impl Cluster {
             next: 0,
         })
     }
+}
+
+/// Equal jobs have the same name, whatever batch they are in.
+fn saved_name(module: &[u8], environment: &Option<EnvironmentRef>, input: &[u8]) -> String {
+    let environment = environment.as_ref().map_or("", |env| &env.hash);
+    let parts = format!("{} {environment} {}", hash(module), hash(input));
+    format!("saved/{}", hash(parts.as_bytes()))
 }
 
 /// Outputs of one `map` call, in the same order as its inputs.
@@ -198,6 +215,14 @@ async fn deliver(store: ObjectStore, (job, result): Finished) {
         }
         Err(error) => Err(anyhow!("job {} {error}", job.index)),
     };
+    if let (Some(name), Ok(data)) = (&job.save_as, &output)
+        && let Err(error) = put(&store, name, data).await
+    {
+        eprintln!(
+            "alloy: could not save the output of job {}: {error}",
+            job.index
+        );
+    }
     // The receiver is gone if the caller stopped reading the batch.
     let _ = job.sender.send((job.index, output));
     for name in used {

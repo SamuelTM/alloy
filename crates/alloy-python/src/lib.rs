@@ -46,7 +46,9 @@ impl Cluster {
     /// nodes with that much to spare, and fails if it uses more memory.
     /// A job that fails, takes longer than `timeout_s` or loses its worker for
     /// `lease_s` is tried again, up to 3 times in total.
-    #[pyo3(signature = (module, inputs, *, env = None, threads = 1, ram_mb = 512, disk_mb = 100, timeout_s = 3600.0, lease_s = 30.0))]
+    /// With `resume`, outputs are kept for a week, and jobs with the same module,
+    /// packages and input are not run again. Use it to continue after a crash.
+    #[pyo3(signature = (module, inputs, *, env = None, threads = 1, ram_mb = 512, disk_mb = 100, timeout_s = 3600.0, lease_s = 30.0, resume = false))]
     #[allow(clippy::too_many_arguments)]
     fn map(
         &self,
@@ -59,6 +61,7 @@ impl Cluster {
         disk_mb: u64,
         timeout_s: f64,
         lease_s: f64,
+        resume: bool,
     ) -> PyResult<Batch> {
         if threads == 0 {
             return Err(PyValueError::new_err("threads must be at least 1"));
@@ -68,6 +71,7 @@ impl Cluster {
             None => None,
         };
         let options = JobOptions {
+            resume,
             environment,
             resources: Resources {
                 threads,

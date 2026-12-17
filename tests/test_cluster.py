@@ -2,6 +2,7 @@
 
 import os
 import subprocess
+import sys
 import time
 
 import pytest
@@ -176,3 +177,40 @@ def test_refused_jobs_wait_for_a_node_that_can_run_them(
 
     start_worker()
     assert list(batch) == [b"a", b"b"]
+
+
+def test_resume_continues_after_the_script_is_killed(
+    start_worker, cluster, module, tmp_path
+):
+    start_worker()
+    log = tmp_path / "log"
+    path = module(
+        f"""
+def run(inputs):
+    data = open(inputs[0]).read()
+    with open({str(log)!r}, "a") as log:
+        print(data, file=log)
+    return data.encode()
+"""
+    )
+    # The path makes these jobs different from those of earlier test runs.
+    inputs = [f"{tmp_path} {i}".encode() for i in range(6)]
+    script = f"""
+import os, alloy
+batch = alloy.connect().map({str(path)!r}, {inputs!r}, resume=True)
+next(batch), next(batch)
+os.kill(os.getpid(), 9)
+"""
+    assert subprocess.run([sys.executable, "-c", script]).returncode == -9
+
+    assert list(cluster.map(path, inputs, resume=True)) == inputs
+    runs = log.read_text().splitlines()
+    assert runs.count(inputs[0].decode()) == 1
+    assert runs.count(inputs[1].decode()) == 1
+
+    # Everything is saved now, and without resume everything runs again.
+    total = len(runs)
+    assert list(cluster.map(path, inputs, resume=True)) == inputs
+    assert len(log.read_text().splitlines()) == total
+    assert list(cluster.map(path, inputs)) == inputs
+    assert len(log.read_text().splitlines()) == total + 6
