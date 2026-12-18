@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use alloy_core::protocol::Resources;
 use anyhow::Result;
-use sysinfo::{MemoryRefreshKind, ProcessRefreshKind, ProcessesToUpdate, System};
+use sysinfo::{MemoryRefreshKind, Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 use tokio::sync::watch;
 
 use crate::gpu;
@@ -99,23 +99,38 @@ impl Monitor {
     }
 }
 
+/// Finds the processes of the jobs, and measures only those: on a machine with
+/// many processes, measuring them all costs several times more.
 fn take_snapshot(system: &mut System) -> Snapshot {
-    system.refresh_processes_specifics(
-        ProcessesToUpdate::All,
-        true,
-        ProcessRefreshKind::nothing().with_memory().without_tasks(),
-    );
+    // Enough to know which process started which.
+    let all = ProcessRefreshKind::nothing().without_tasks();
+    system.refresh_processes_specifics(ProcessesToUpdate::All, true, all);
     let mut snapshot = Snapshot::default();
     for (pid, process) in system.processes() {
-        let pid = pid.as_u32();
-        let ram = footprint(pid).unwrap_or(process.memory());
-        snapshot.ram.insert(pid, ram);
         if let Some(parent) = process.parent() {
             let siblings = snapshot.children.entry(parent.as_u32()).or_default();
-            siblings.push(pid);
+            siblings.push(pid.as_u32());
         }
     }
+    measure(system, &mut snapshot);
     snapshot
+}
+
+/// Fills in the memory of the worker and everything it started.
+fn measure(system: &mut System, snapshot: &mut Snapshot) {
+    let jobs: Vec<Pid> = snapshot
+        .tree(std::process::id())
+        .into_iter()
+        .map(Pid::from_u32)
+        .collect();
+    let memory = ProcessRefreshKind::nothing().with_memory().without_tasks();
+    system.refresh_processes_specifics(ProcessesToUpdate::Some(&jobs), false, memory);
+    for pid in jobs {
+        if let Some(process) = system.process(pid) {
+            let ram = footprint(pid.as_u32()).unwrap_or(process.memory());
+            snapshot.ram.insert(pid.as_u32(), ram);
+        }
+    }
 }
 
 /// The memory that macOS charges to a process. The usual number misses the GPU.
