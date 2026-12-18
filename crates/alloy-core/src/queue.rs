@@ -136,6 +136,12 @@ impl Queue {
         &mut self.pending[position].1
     }
 
+    /// Whether some job waits for a worker.
+    pub fn has_pending(&self) -> bool {
+        let mut ids = self.pending.iter().flat_map(|(_, ids)| ids);
+        ids.any(|id| self.jobs.get(id).is_some_and(|job| !job.sender.is_closed()))
+    }
+
     /// Picks the first job that the worker can run now, and starts its lease.
     // shortcut: small jobs can keep a big one waiting forever,
     // reserve nodes for big jobs if that happens in practice.

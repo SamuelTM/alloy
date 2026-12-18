@@ -5,8 +5,10 @@ import pty
 import subprocess
 import sys
 import termios
+import threading
 import time
 
+import alloy
 import pytest
 
 from conftest import MASTER_ACCESS
@@ -177,6 +179,29 @@ def test_long_job_keeps_its_lease(start_worker, cluster, module):
     start = time.monotonic()
     assert list(cluster.map(module(source), [b""], lease_s=1)) == [b"done"]
     assert time.monotonic() - start < 7
+
+
+def test_two_scripts_share_the_workers(start_worker, cluster, module):
+    start_worker(threads=2)
+    path = module(ECHO)
+    idle = alloy.connect(MASTER_ACCESS)
+    outputs = {}
+
+    def send(name: str) -> None:
+        inputs = [f"{name} {i}".encode() for i in range(30)]
+        other = alloy.connect(MASTER_ACCESS)
+        outputs[name] = list(other.map(path, inputs)) == inputs
+
+    start = time.monotonic()
+    scripts = [threading.Thread(target=send, args=(name,)) for name in "ab"]
+    for script in scripts:
+        script.start()
+    for script in scripts:
+        script.join()
+    assert outputs == {"a": True, "b": True}
+    # Requests for work do not go to the masters that have no jobs.
+    assert time.monotonic() - start < 6
+    del idle
 
 
 def test_one_worker_runs_jobs_at_the_same_time_up_to_its_limits(

@@ -21,6 +21,7 @@ use crate::protocol::{
 use crate::queue::{Finished, Job, JobOptions, Output, Queue};
 
 const LEASE_CHECK: Duration = Duration::from_secs(1);
+const PENDING_CHECK: Duration = Duration::from_millis(50);
 /// Workers need a moment to show up before warning that none can run a job.
 const STUCK_WARNING_DELAY: Duration = Duration::from_secs(5);
 const STUCK_WARNING_INTERVAL: Duration = Duration::from_secs(60);
@@ -44,19 +45,13 @@ impl Cluster {
 
         let results = client.subscribe(RESULT_SUBJECT).await?;
         let heartbeats = client.subscribe(HEARTBEAT_SUBJECT).await?;
-        // The queue group sends each request to a single master, so two scripts
-        // running at the same time never hand two jobs to the same request.
-        let requests = client
-            .queue_subscribe(WORK_SUBJECT, "masters".into())
-            .await?;
-
         let mut tasks = JoinSet::new();
         let collect = collect_results(results, client.clone(), stores.clone(), queue.clone());
         tasks.spawn(collect);
         tasks.spawn(renew_leases(heartbeats, client.clone(), queue.clone()));
         tasks.spawn(expire_leases(stores.clone(), queue.clone()));
         tasks.spawn(warn_about_stuck_jobs(queue.clone()));
-        tasks.spawn(hand_out_jobs(requests, client, queue.clone()));
+        tasks.spawn(hand_out_jobs(client, queue.clone()));
         Ok(Arc::new(Self {
             stores,
             queue,
@@ -150,29 +145,55 @@ impl Batch {
     }
 }
 
-async fn hand_out_jobs(mut requests: Subscriber, client: Client, queue: Arc<Mutex<Queue>>) {
+/// Answers the workers that ask for work, while there are jobs to give.
+///
+/// NATS sends each request to one master of the group, so two scripts never hand
+/// two jobs to the same request. A master without pending jobs leaves the group,
+/// so that the requests go to the masters that have some.
+async fn hand_out_jobs(client: Client, queue: Arc<Mutex<Queue>>) {
+    let has_pending = || queue.lock().unwrap().has_pending();
     let mut warned = HashSet::new();
-    while let Some(message) = requests.next().await {
-        let Some(reply) = message.reply else { continue };
-        let Some(work) = parse::<WorkRequest>(&message.payload) else {
+    loop {
+        while !has_pending() {
+            tokio::time::sleep(PENDING_CHECK).await;
+        }
+        let group = "masters".into();
+        let Ok(mut requests) = client.queue_subscribe(WORK_SUBJECT, group).await else {
+            tokio::time::sleep(LEASE_CHECK).await;
             continue;
         };
-        // It would misread the jobs, or this master would misread its answers.
-        let request = if work.protocol == PROTOCOL {
-            queue.lock().unwrap().take(&work, Instant::now())
-        } else {
-            if warned.insert(work.session) {
-                log(format!(
-                    "alloy: {} gets no jobs, because it runs another version of alloy. \
-                     Use the same version on every machine",
-                    work.worker
-                ));
+        let mut leaving = false;
+        loop {
+            // Requests that were already on their way still get an answer.
+            if !leaving && !has_pending() {
+                leaving = requests.drain().await.is_ok();
             }
-            None
-        };
-        let body = serde_json::to_vec(&request).expect("job requests are valid JSON");
-        if let Err(error) = client.publish(reply, body.into()).await {
-            log(format!("alloy: could not hand out a job: {error}"));
+            let message = match tokio::time::timeout(PENDING_CHECK, requests.next()).await {
+                Ok(Some(message)) => message,
+                Ok(None) => break,
+                Err(_) => continue,
+            };
+            let Some(reply) = message.reply else { continue };
+            let Some(work) = parse::<WorkRequest>(&message.payload) else {
+                continue;
+            };
+            // It would misread the jobs, or this master would misread its answers.
+            let request = if work.protocol == PROTOCOL {
+                queue.lock().unwrap().take(&work, Instant::now())
+            } else {
+                if warned.insert(work.session) {
+                    log(format!(
+                        "alloy: {} gets no jobs, because it runs another version of alloy. \
+                         Use the same version on every machine",
+                        work.worker
+                    ));
+                }
+                None
+            };
+            let body = serde_json::to_vec(&request).expect("job requests are valid JSON");
+            if let Err(error) = client.publish(reply, body.into()).await {
+                log(format!("alloy: could not hand out a job: {error}"));
+            }
         }
     }
 }
