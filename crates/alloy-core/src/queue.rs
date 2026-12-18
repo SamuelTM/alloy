@@ -245,13 +245,20 @@ impl Queue {
         Some(text)
     }
 
-    pub fn renew(&mut self, heartbeat: &Heartbeat, now: Instant) {
-        if let Some(job) = self.jobs.get_mut(&heartbeat.job_id)
-            && job.request.attempt == heartbeat.attempt
-            && job.deadline.is_some()
-        {
+    /// Keeps the lease of a job that a worker is running. Returns whether the job
+    /// is still wanted from that worker, or `None` if it belongs to another master.
+    pub fn renew(&mut self, heartbeat: &Heartbeat, now: Instant) -> Option<bool> {
+        let job = self.jobs.get_mut(&heartbeat.job_id)?;
+        if job.sender.is_closed() {
+            // Nobody is reading the batch anymore.
+            self.jobs.remove(&heartbeat.job_id);
+            return Some(false);
+        }
+        let wanted = job.request.attempt == heartbeat.attempt && job.deadline.is_some();
+        if wanted {
             job.deadline = Some(job.lease_end(now));
         }
+        Some(wanted)
     }
 
     /// Records a response. Returns the job if it is over.
@@ -564,13 +571,36 @@ mod tests {
             job_id: "a".into(),
             attempt: 1,
         };
-        queue.renew(&heartbeat, start + LEASE / 2);
+        assert_eq!(queue.renew(&heartbeat, start + LEASE / 2), Some(true));
         queue.expire(start + LEASE);
         assert!(
             queue
                 .take(&worker("first", NEEDED), start + LEASE)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn heartbeat_of_a_job_that_is_not_wanted_is_told_so() {
+        let (mut queue, receiver) = queue_with_job();
+        let start = Instant::now();
+        queue.take(&worker("first", NEEDED), start);
+        let heartbeat = |job_id: &str, attempt| Heartbeat {
+            job_id: job_id.into(),
+            attempt,
+        };
+        assert_eq!(queue.renew(&heartbeat("of another master", 1), start), None);
+
+        // The worker was too slow, and the job went to another one.
+        queue.expire(start + LEASE);
+        queue.take(&worker("second", NEEDED), start + LEASE);
+        assert_eq!(queue.renew(&heartbeat("a", 1), start + LEASE), Some(false));
+        assert_eq!(queue.renew(&heartbeat("a", 2), start + LEASE), Some(true));
+
+        // The script stopped reading the batch.
+        drop(receiver);
+        assert_eq!(queue.renew(&heartbeat("a", 2), start + LEASE), Some(false));
+        assert!(queue.jobs.is_empty());
     }
 
     #[test]

@@ -148,7 +148,11 @@ impl Worker {
         let start = Instant::now();
         let result = tokio::select! {
             result = self.run_job(job) => result,
-            error = self.send_heartbeats(job) => Err(error),
+            reason = self.send_heartbeats(job) => {
+                // Dropping `run_job` killed the processes of the job.
+                log(format!("{} stopped: {reason}", job.job_id));
+                return;
+            }
         };
         // Errors from the job itself are part of the outcome. The others are problems
         // of this node, and the job may run elsewhere. Those that get here come from
@@ -179,18 +183,34 @@ impl Worker {
         }
     }
 
-    /// Only returns if it cannot keep the lease of the job.
-    async fn send_heartbeats(&self, job: &JobRequest) -> anyhow::Error {
+    /// Keeps the lease of the job. Only returns when the job must stop, with the reason.
+    async fn send_heartbeats(&self, job: &JobRequest) -> &'static str {
         let heartbeat = Heartbeat {
             job_id: job.job_id.clone(),
             attempt: job.attempt,
         };
         let body = serde_json::to_vec(&heartbeat).expect("heartbeats are valid JSON");
+        let lease = Duration::from_millis(job.lease_ms);
+        let mut answered = Instant::now();
         loop {
-            tokio::time::sleep(Duration::from_millis(job.lease_ms / 3)).await;
-            let sent = self.client.publish(HEARTBEAT_SUBJECT, body.clone().into());
-            if let Err(error) = sent.await {
-                return error.into();
+            tokio::time::sleep(lease / 3).await;
+            // Masters before version 2 do not answer.
+            if job.protocol < 2 {
+                let sent = self.client.publish(HEARTBEAT_SUBJECT, body.clone().into());
+                if sent.await.is_err() {
+                    return "the connection closed";
+                }
+                continue;
+            }
+            let request = self.client.request(HEARTBEAT_SUBJECT, body.clone().into());
+            match tokio::time::timeout(lease / 3, request).await {
+                Ok(Ok(answer)) if *answer.payload == *b"false" => {
+                    return "the master does not want it anymore";
+                }
+                Ok(Ok(_)) => answered = Instant::now(),
+                // By now the master has given the job to another worker, or is gone.
+                _ if answered.elapsed() >= lease => return "the master does not answer",
+                _ => {}
             }
         }
     }

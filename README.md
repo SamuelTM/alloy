@@ -125,7 +125,8 @@ the same script again and it continues from where it stopped.
 
 **When things go wrong.** A job that fails or loses its machine is tried up to three
 times, on another machine if there is one. A job that runs out of time or memory
-fails at once. If no machine can take it, it waits, and alloy tells you why.
+fails at once. If no machine can take it, it waits, and alloy tells you why. When
+your script stops, its jobs stop too.
 
 ## Working on alloy
 

@@ -52,7 +52,7 @@ impl Cluster {
 
         let mut tasks = JoinSet::new();
         tasks.spawn(collect_results(results, stores.clone(), queue.clone()));
-        tasks.spawn(renew_leases(heartbeats, queue.clone()));
+        tasks.spawn(renew_leases(heartbeats, client.clone(), queue.clone()));
         tasks.spawn(expire_leases(stores.clone(), queue.clone()));
         tasks.spawn(warn_about_stuck_jobs(queue.clone()));
         tasks.spawn(hand_out_jobs(requests, client, queue.clone()));
@@ -176,10 +176,16 @@ async fn hand_out_jobs(mut requests: Subscriber, client: Client, queue: Arc<Mute
     }
 }
 
-async fn renew_leases(mut heartbeats: Subscriber, queue: Arc<Mutex<Queue>>) {
+/// Answers each heartbeat with whether the job is still wanted, so that workers
+/// stop jobs that nobody waits for. Only the master of the job answers.
+async fn renew_leases(mut heartbeats: Subscriber, client: Client, queue: Arc<Mutex<Queue>>) {
     while let Some(message) = heartbeats.next().await {
-        if let Some(heartbeat) = parse::<Heartbeat>(&message.payload) {
-            queue.lock().unwrap().renew(&heartbeat, Instant::now());
+        let Some(heartbeat) = parse::<Heartbeat>(&message.payload) else {
+            continue;
+        };
+        let wanted = queue.lock().unwrap().renew(&heartbeat, Instant::now());
+        if let (Some(reply), Some(wanted)) = (message.reply, wanted) {
+            let _ = client.publish(reply, wanted.to_string().into()).await;
         }
     }
 }

@@ -126,6 +126,51 @@ def test_job_survives_the_death_of_its_worker(start_worker, cluster, module, tmp
     assert list(batch) == [b"recovered"]
 
 
+# Writes its process id, and leaves a mark if it runs until the end.
+MARK_WHEN_DONE = """
+import os, time
+from pathlib import Path
+
+def run(inputs):
+    folder = Path(open(inputs[0]).read())
+    (folder / "pid").write_text(str(os.getpid()))
+    time.sleep(6)
+    (folder / "done").touch()
+    return b""
+"""
+
+
+def test_jobs_stop_when_the_script_is_killed(start_worker, module, tmp_path):
+    start_worker()
+    path = module(MARK_WHEN_DONE)
+    script = f"""
+import alloy
+batch = alloy.connect({str(MASTER_ACCESS)!r}).map({str(path)!r}, [{str(tmp_path).encode()!r}], lease_s=1)
+next(batch)
+"""
+    master = subprocess.Popen([sys.executable, "-c", script])
+    pid_file = tmp_path / "pid"
+    wait_until(lambda: pid_file.exists() and pid_file.read_text())
+    master.kill()
+    master.wait()
+
+    job = int(pid_file.read_text())
+    wait_until(lambda: not is_running(job), seconds=4)
+    assert not (tmp_path / "done").exists()
+
+
+def test_jobs_stop_when_nobody_reads_the_batch(start_worker, cluster, module, tmp_path):
+    start_worker()
+    batch = cluster.map(module(MARK_WHEN_DONE), [str(tmp_path).encode()], lease_s=1)
+    pid_file = tmp_path / "pid"
+    wait_until(lambda: pid_file.exists() and pid_file.read_text())
+    del batch
+
+    job = int(pid_file.read_text())
+    wait_until(lambda: not is_running(job), seconds=4)
+    assert not (tmp_path / "done").exists()
+
+
 def test_long_job_keeps_its_lease(start_worker, cluster, module):
     start_worker(), start_worker()
     source = "import time, os\ndef run(inputs):\n    time.sleep(4)\n    return b'done'\n"
