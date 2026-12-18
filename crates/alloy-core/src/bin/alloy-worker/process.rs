@@ -71,7 +71,7 @@ pub async fn run(
     inputs: &[PathBuf],
     job: &JobRequest,
     priority: Priority,
-    monitor: Monitor,
+    monitor: &Monitor,
 ) -> Result<Result<(), Failure>> {
     let log_path = folder.join("log");
     let log = File::create(&log_path)?;

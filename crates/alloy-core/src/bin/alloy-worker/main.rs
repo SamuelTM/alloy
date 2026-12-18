@@ -307,7 +307,7 @@ impl Worker {
             &inputs,
             job,
             self.config.limits.cpu.priority,
-            self.monitor.clone(),
+            &self.monitor,
         )
         .await;
         let result = match result {

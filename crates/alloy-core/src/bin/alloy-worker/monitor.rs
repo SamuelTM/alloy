@@ -11,14 +11,19 @@ use tokio::sync::watch;
 
 use crate::gpu;
 
-const INTERVAL: Duration = Duration::from_millis(500);
+/// How often the memory of the jobs is measured. A job that grows fast gets this
+/// much time to go over its limit.
+const INTERVAL: Duration = Duration::from_millis(100);
+/// Looking for new processes and reading the GPU cost more, so they are done once
+/// in this many measurements.
+const SCAN_EVERY: u32 = 5;
 const MB: u64 = 1024 * 1024;
 
 #[derive(Default)]
 struct Snapshot {
-    children: HashMap<u32, Vec<u32>>,
+    children: Arc<HashMap<u32, Vec<u32>>>,
     ram: HashMap<u32, u64>,
-    gpu: gpu::Reading,
+    gpu: Arc<gpu::Reading>,
 }
 
 impl Snapshot {
@@ -69,29 +74,51 @@ impl Monitor {
         let (sender, receiver) = watch::channel(Arc::default());
         std::thread::spawn(move || {
             let meter = with_gpu.then(gpu::Meter::open).flatten();
+            let mut last = Arc::<Snapshot>::default();
+            let mut round = 0;
+            let mut listeners = 0;
             while !sender.is_closed() {
                 std::thread::sleep(INTERVAL);
-                // The worker keeps one receiver, and each job adds another.
-                if sender.receiver_count() > 1 {
-                    let mut snapshot = take_snapshot(&mut system);
-                    if let Some(meter) = &meter {
-                        snapshot.gpu = meter.read(&snapshot.tree(std::process::id()));
-                    }
-                    sender.send_replace(Arc::new(snapshot));
+                // The worker keeps one receiver, and each job adds another. A new
+                // job is a new process, which only a scan finds.
+                if sender.receiver_count() != listeners {
+                    listeners = sender.receiver_count();
+                    round = 0;
                 }
+                if listeners <= 1 {
+                    continue;
+                }
+                let mut snapshot = Snapshot {
+                    children: last.children.clone(),
+                    ram: HashMap::new(),
+                    gpu: last.gpu.clone(),
+                };
+                if round % SCAN_EVERY == 0 {
+                    snapshot.children = Arc::new(list_children(&mut system));
+                    if let Some(meter) = &meter {
+                        let jobs = snapshot.tree(std::process::id());
+                        snapshot.gpu = Arc::new(meter.read(&jobs));
+                    }
+                }
+                measure(&mut system, &mut snapshot);
+                round += 1;
+                last = Arc::new(snapshot);
+                sender.send_replace(last.clone());
             }
         });
         Ok(Self(receiver))
     }
 
     /// Waits until the job uses more than it declared, and says what it used.
-    pub async fn exceeds(mut self, root: u32, gpu_id: Option<u32>, declared: &Resources) -> String {
+    /// The process must exist before the call, to be found at once.
+    pub async fn exceeds(&self, root: u32, gpu_id: Option<u32>, declared: &Resources) -> String {
+        let mut snapshots = self.0.clone();
         loop {
-            if self.0.changed().await.is_err() {
+            if snapshots.changed().await.is_err() {
                 // Without measurements there is nothing to report.
                 std::future::pending::<()>().await;
             }
-            let snapshot = self.0.borrow_and_update().clone();
+            let snapshot = snapshots.borrow_and_update().clone();
             if let Some(error) = snapshot.over_limit(root, gpu_id, declared) {
                 return error;
             }
@@ -99,21 +126,21 @@ impl Monitor {
     }
 }
 
-/// Finds the processes of the jobs, and measures only those: on a machine with
-/// many processes, measuring them all costs several times more.
-fn take_snapshot(system: &mut System) -> Snapshot {
-    // Enough to know which process started which.
+/// Lists which process started which, without measuring them: on a machine with
+/// many processes, that would cost several times more.
+fn list_children(system: &mut System) -> HashMap<u32, Vec<u32>> {
     let all = ProcessRefreshKind::nothing().without_tasks();
     system.refresh_processes_specifics(ProcessesToUpdate::All, true, all);
-    let mut snapshot = Snapshot::default();
+    let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
     for (pid, process) in system.processes() {
         if let Some(parent) = process.parent() {
-            let siblings = snapshot.children.entry(parent.as_u32()).or_default();
-            siblings.push(pid.as_u32());
+            children
+                .entry(parent.as_u32())
+                .or_default()
+                .push(pid.as_u32());
         }
     }
-    measure(system, &mut snapshot);
-    snapshot
+    children
 }
 
 /// Fills in the memory of the worker and everything it started.
@@ -171,13 +198,13 @@ mod tests {
     /// Process 1 started 2, which started 3. Process 4 is not related.
     fn snapshot(ram: u64, vram: u64) -> Snapshot {
         Snapshot {
-            children: HashMap::from([(1, vec![2]), (2, vec![3])]),
+            children: HashMap::from([(1, vec![2]), (2, vec![3])]).into(),
             ram: HashMap::from([(1, ram * MB), (4, 9000 * MB)]),
-            gpu: gpu::Reading {
+            gpu: Arc::new(gpu::Reading {
                 local: HashMap::from([(3, vram * MB), (4, 9000 * MB)]),
                 // Here the numbers belong to other processes, except for 70.
                 outside: HashMap::from([(1, 9000 * MB), (70, 30 * MB)]),
-            },
+            }),
         }
     }
 
