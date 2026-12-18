@@ -9,7 +9,7 @@ use anyhow::{Context, Result};
 use async_nats::Client;
 use async_nats::jetstream::{
     self,
-    object_store::{self, ObjectStore},
+    object_store::{self, GetErrorKind, ObjectStore},
 };
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncReadExt;
@@ -202,23 +202,84 @@ impl Stores {
     }
 }
 
-pub async fn put(store: &ObjectStore, name: &str, mut data: &[u8]) -> Result<()> {
-    store.put(name, &mut data).await?;
-    Ok(())
+const ATTEMPTS: u32 = 3;
+const RETRY_PAUSE: Duration = Duration::from_secs(2);
+
+/// Tries again when `action` fails, since most problems of a network pass.
+async fn retry<T, F: Future<Output = Result<T>>>(
+    pause: Duration,
+    mut action: impl FnMut() -> F,
+) -> Result<T> {
+    let mut attempt = 1;
+    loop {
+        match action().await {
+            Err(_) if attempt < ATTEMPTS => {
+                attempt += 1;
+                tokio::time::sleep(pause).await;
+            }
+            result => return result,
+        }
+    }
 }
 
+pub async fn put(store: &ObjectStore, name: &str, data: &[u8]) -> Result<()> {
+    retry(RETRY_PAUSE, || async {
+        let mut data = data;
+        store.put(name, &mut data).await?;
+        Ok(())
+    })
+    .await
+}
+
+pub async fn get(store: &ObjectStore, name: &str) -> Result<Vec<u8>> {
+    retry(RETRY_PAUSE, || find(store, name))
+        .await?
+        .with_context(|| format!("{name} does not exist"))
+}
+
+/// Returns `None` if the object does not exist.
+///
 /// Fails if the transfer stalls. The client would wait forever, and a job with a
 /// stalled download would keep its lease.
-pub async fn get(store: &ObjectStore, name: &str) -> Result<Vec<u8>> {
+pub async fn find(store: &ObjectStore, name: &str) -> Result<Option<Vec<u8>>> {
     let stalled = || format!("the download of {name} stalled");
     let mut data = Vec::new();
-    let mut object = timeout(STALL_TIMEOUT, store.get(name))
+    let mut object = match timeout(STALL_TIMEOUT, store.get(name))
         .await
-        .with_context(stalled)??;
+        .with_context(stalled)?
+    {
+        Ok(object) => object,
+        Err(error) if error.kind() == GetErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
     while timeout(STALL_TIMEOUT, object.read_buf(&mut data))
         .await
         .with_context(stalled)??
         > 0
     {}
-    Ok(data)
+    Ok(Some(data))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Fails the first `failures` calls, and returns how many calls it took.
+    async fn fail_first(failures: u32) -> Result<u32> {
+        let calls = std::cell::Cell::new(0);
+        retry(Duration::ZERO, || {
+            calls.set(calls.get() + 1);
+            let done = calls.get() > failures;
+            async move { done.then_some(()).context("no") }
+        })
+        .await?;
+        Ok(calls.get())
+    }
+
+    #[tokio::test]
+    async fn failures_are_tried_again_a_few_times() {
+        assert_eq!(fail_first(0).await.unwrap(), 1);
+        assert_eq!(fail_first(ATTEMPTS - 1).await.unwrap(), ATTEMPTS);
+        assert!(fail_first(ATTEMPTS).await.is_err());
+    }
 }

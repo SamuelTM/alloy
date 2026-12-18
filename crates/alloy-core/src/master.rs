@@ -16,7 +16,7 @@ use crate::access;
 use crate::environment::hash;
 use crate::protocol::{
     EnvironmentRef, HEARTBEAT_SUBJECT, Heartbeat, JobRequest, JobResponse, PROTOCOL,
-    RESULT_SUBJECT, Stores, WORK_SUBJECT, WorkRequest, get, put,
+    RESULT_SUBJECT, Stores, WORK_SUBJECT, WorkRequest, find, get, put,
 };
 use crate::queue::{Finished, Job, JobOptions, Output, Queue};
 
@@ -87,7 +87,7 @@ impl Cluster {
                 .resume
                 .then(|| saved_name(module, &environment, input));
             if let Some(name) = &save_as
-                && let Ok(output) = get(&self.stores.jobs, name).await
+                && let Ok(Some(output)) = find(&self.stores.jobs, name).await
             {
                 let _ = sender.send((index, Ok(output)));
                 continue;
@@ -228,8 +228,11 @@ async fn deliver(stores: Stores, (job, result): Finished) {
     let output = match result {
         Ok(name) => {
             let data = get(&stores.outputs, &name).await;
-            // Best effort: the store expires what is left behind.
-            let _ = stores.outputs.delete(name).await;
+            // An output that could not be read stays, so that the work is not lost
+            // for good. Otherwise, best effort: the store expires what is left behind.
+            if data.is_ok() {
+                let _ = stores.outputs.delete(name).await;
+            }
             data
         }
         Err(error) => Err(anyhow!("job {} {error}", job.index)),
