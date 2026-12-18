@@ -1,7 +1,8 @@
 //! Messages and storage shared by the master and the workers.
 //!
-//! Messages only carry object names. Payloads go through the Object Store,
-//! because NATS limits each message to 1 MB by default.
+//! Small payloads travel inside the messages. Bigger ones go through the Object
+//! Store, and the messages carry their names, because NATS limits each message to
+//! 1 MB by default.
 
 use std::time::Duration;
 
@@ -11,9 +12,24 @@ use async_nats::jetstream::{
     self,
     object_store::{self, GetErrorKind, ObjectStore},
 };
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncReadExt;
 use tokio::time::timeout;
+
+/// Payloads up to this size travel inside the messages, which takes far fewer
+/// trips over the network. As text, they get a third bigger.
+pub const INLINE_LIMIT: usize = 256 * 1024;
+
+/// Turns a payload into text that fits in a message.
+pub fn to_text(data: &[u8]) -> String {
+    STANDARD.encode(data)
+}
+
+pub fn from_text(text: &str) -> Result<Vec<u8>> {
+    STANDARD.decode(text).context("invalid payload")
+}
 
 const STALL_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -108,6 +124,9 @@ pub struct JobRequest {
     pub environment: Option<EnvironmentRef>,
     /// Objects given to `run`, in order.
     pub inputs: Vec<String>,
+    /// A small input, as text. It comes before the objects.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inline_input: Option<String>,
     /// What the job needs. The worker stops a job that uses more memory.
     pub resources: Resources,
     /// Maximum execution time.
@@ -136,13 +155,14 @@ pub struct JobResponse {
 #[serde(tag = "status", rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum Outcome {
     Success {
+        /// Object with the output, unless it is in `data`.
         output: String,
+        /// A small output, as text.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        data: Option<String>,
     },
     /// The job is to blame.
-    Failed {
-        reason: FailReason,
-        error: String,
-    },
+    Failed { reason: FailReason, error: String },
     /// The node is to blame. Another one may be able to run the job.
     Rejected {
         error: String,

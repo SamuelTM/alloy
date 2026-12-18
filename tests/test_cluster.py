@@ -72,10 +72,12 @@ def test_outputs_keep_the_order_and_jobs_are_shared(start_worker, cluster, modul
     assert len({worker for _, worker in outputs}) == 2
 
 
-def test_payload_above_the_message_limit(start_worker, cluster, module):
+def test_payloads_of_any_size(start_worker, cluster, module):
     start_worker()
-    big = b"x" * 5_000_000
-    assert list(cluster.map(module(ECHO), [big])) == [big]
+    # Up to 256 KB they travel inside the messages, which are limited to 1 MB.
+    sizes = [0, 1, 256 * 1024, 256 * 1024 + 1, 5_000_000]
+    inputs = [bytes(range(256)) * (size // 256) + b"x" * (size % 256) for size in sizes]
+    assert list(cluster.map(module(ECHO), inputs)) == inputs
 
 
 def test_no_inputs(cluster, module):

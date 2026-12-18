@@ -7,6 +7,7 @@ use crate::log::log;
 use anyhow::{Context, Result, anyhow};
 use async_nats::{Client, Subscriber};
 use futures_util::StreamExt;
+use futures_util::stream::FuturesOrdered;
 use serde::de::DeserializeOwned;
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
@@ -15,13 +16,15 @@ use uuid::Uuid;
 use crate::access;
 use crate::environment::hash;
 use crate::protocol::{
-    EnvironmentRef, HEARTBEAT_SUBJECT, Heartbeat, JobRequest, JobResponse, PROTOCOL,
-    RESULT_SUBJECT, Stores, WORK_SUBJECT, WorkRequest, find, get, put,
+    EnvironmentRef, HEARTBEAT_SUBJECT, Heartbeat, INLINE_LIMIT, JobRequest, JobResponse, PROTOCOL,
+    RESULT_SUBJECT, Stores, WORK_SUBJECT, WorkRequest, find, from_text, get, put, to_text,
 };
-use crate::queue::{Finished, Job, JobOptions, Output, Queue};
+use crate::queue::{Finished, Job, JobOptions, Output, Queue, Stored};
 
 const LEASE_CHECK: Duration = Duration::from_secs(1);
 const PENDING_CHECK: Duration = Duration::from_millis(50);
+/// How many inputs are stored at the same time.
+const TRANSFERS: usize = 16;
 /// Workers need a moment to show up before warning that none can run a job.
 const STUCK_WARNING_DELAY: Duration = Duration::from_secs(5);
 const STUCK_WARNING_INTERVAL: Duration = Duration::from_secs(60);
@@ -78,39 +81,90 @@ impl Cluster {
         }
 
         let (sender, receiver) = mpsc::unbounded_channel();
-        for (index, input) in inputs.iter().enumerate() {
-            let save_as = options
-                .resume
-                .then(|| saved_name(module, &environment, input));
-            if let Some(name) = &save_as
-                && let Ok(Some(output)) = find(&self.stores.jobs, name).await
+        let batch = NewBatch {
+            module,
+            module_name,
+            environment,
+            options,
+            sender,
+        };
+        // Several at a time, since each one waits for the network. Jobs still enter
+        // the queue in the order of the inputs.
+        let mut inputs = inputs.iter().enumerate();
+        let mut preparing = FuturesOrdered::new();
+        loop {
+            while preparing.len() < TRANSFERS
+                && let Some((index, input)) = inputs.next()
             {
-                let _ = sender.send((index, Ok(output)));
-                continue;
+                preparing.push_back(self.prepare(&batch, index, input));
             }
-            let job_id = Uuid::new_v4().to_string();
-            let input_name = format!("{job_id}/input");
-            put(&self.stores.jobs, &input_name, input).await?;
-            let request = JobRequest {
-                protocol: PROTOCOL,
-                job_id,
-                attempt: 0,
-                module: module_name.clone(),
-                environment: environment.clone(),
-                inputs: vec![input_name],
-                resources: options.resources,
-                timeout_ms: options.timeout.as_millis() as u64,
-                lease_ms: options.lease.as_millis() as u64,
+            let Some(job) = preparing.next().await else {
+                break;
             };
-            let job = Job::new(request, index, sender.clone(), save_as);
-            self.queue.lock().unwrap().push(job);
+            if let Some(job) = job? {
+                self.queue.lock().unwrap().push(job);
+            }
         }
+        drop(preparing);
         Ok(Batch {
             _cluster: self.clone(),
             receiver,
             ready: BTreeMap::new(),
             next: 0,
         })
+    }
+}
+
+/// What the jobs of a `map` call have in common.
+struct NewBatch<'a> {
+    module: &'a [u8],
+    module_name: String,
+    environment: Option<EnvironmentRef>,
+    options: &'a JobOptions,
+    sender: mpsc::UnboundedSender<(usize, Output)>,
+}
+
+impl Cluster {
+    /// Sends a saved output to the caller, or else creates the job of an input.
+    async fn prepare(
+        &self,
+        batch: &NewBatch<'_>,
+        index: usize,
+        input: &[u8],
+    ) -> Result<Option<Job>> {
+        let options = batch.options;
+        let save_as = options
+            .resume
+            .then(|| saved_name(batch.module, &batch.environment, input));
+        if let Some(name) = &save_as
+            && let Ok(Some(output)) = find(&self.stores.jobs, name).await
+        {
+            let _ = batch.sender.send((index, Ok(output)));
+            return Ok(None);
+        }
+        let job_id = Uuid::new_v4().to_string();
+        let mut inputs = Vec::new();
+        let mut inline_input = None;
+        if input.len() <= INLINE_LIMIT {
+            inline_input = Some(to_text(input));
+        } else {
+            inputs.push(format!("{job_id}/input"));
+            put(&self.stores.jobs, &inputs[0], input).await?;
+        }
+        let request = JobRequest {
+            protocol: PROTOCOL,
+            job_id,
+            attempt: 0,
+            module: batch.module_name.clone(),
+            environment: batch.environment.clone(),
+            inputs,
+            inline_input,
+            resources: options.resources,
+            timeout_ms: options.timeout.as_millis() as u64,
+            lease_ms: options.lease.as_millis() as u64,
+        };
+        let sender = batch.sender.clone();
+        Ok(Some(Job::new(request, index, sender, save_as)))
     }
 }
 
@@ -267,7 +321,8 @@ async fn collect_results(
 /// Sends the output to the caller and deletes the objects of the job.
 async fn deliver(stores: Stores, (job, result): Finished) {
     let output = match result {
-        Ok(name) => {
+        Ok(Stored::Inline(text)) => from_text(&text),
+        Ok(Stored::Object(name)) => {
             let data = get(&stores.outputs, &name).await;
             // An output that could not be read stays, so that the work is not lost
             // for good. Otherwise, best effort: the store expires what is left behind.

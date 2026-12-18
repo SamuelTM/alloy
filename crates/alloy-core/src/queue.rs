@@ -104,8 +104,16 @@ struct SeenWorker {
     at: Instant,
 }
 
-/// A job that left the queue, with its output object or its error.
-pub type Finished = (Job, Result<String, String>);
+/// Where the output of a finished job is.
+#[derive(Debug)]
+pub enum Stored {
+    Object(String),
+    /// Inside the message, as text.
+    Inline(String),
+}
+
+/// A job that left the queue, with its output or its error.
+pub type Finished = (Job, Result<Stored, String>);
 
 #[derive(Default)]
 pub struct Queue {
@@ -278,9 +286,10 @@ impl Queue {
         let job = self.jobs.get(&response.job_id)?;
         match response.outcome {
             // Good from any attempt, even one that was considered lost.
-            Outcome::Success { output } => {
+            Outcome::Success { output, data } => {
                 let job = self.jobs.remove(&response.job_id)?;
-                Some((job, Ok(output)))
+                let stored = data.map_or(Stored::Object(output), Stored::Inline);
+                Some((job, Ok(stored)))
             }
             Outcome::Failed { reason, error } => {
                 if job.request.attempt != response.attempt || job.deadline.is_none() {
@@ -376,6 +385,7 @@ mod tests {
             module: String::new(),
             environment: None,
             inputs: vec![],
+            inline_input: None,
             resources: NEEDED,
             timeout_ms: 0,
             lease_ms: LEASE.as_millis() as u64,
@@ -408,7 +418,10 @@ mod tests {
     }
 
     fn success() -> Outcome {
-        Outcome::Success { output: "x".into() }
+        Outcome::Success {
+            output: "x".into(),
+            data: None,
+        }
     }
 
     fn failure() -> Outcome {

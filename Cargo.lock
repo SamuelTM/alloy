@@ -17,6 +17,7 @@ version = "0.2.0"
 dependencies = [
  "anyhow",
  "async-nats",
+ "base64 0.22.1",
  "futures-util",
  "libc",
  "nkeys",

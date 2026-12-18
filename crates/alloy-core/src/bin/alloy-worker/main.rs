@@ -8,16 +8,17 @@ mod gpu;
 mod monitor;
 mod process;
 
+use std::collections::HashMap;
 use std::fs::File;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use alloy_core::access;
 use alloy_core::log::log;
 use alloy_core::protocol::{
-    HEARTBEAT_SUBJECT, Heartbeat, JobRequest, JobResponse, Outcome, PROTOCOL, RESULT_SUBJECT,
-    Resources, Stores, WORK_SUBJECT, WorkRequest, get, put,
+    HEARTBEAT_SUBJECT, Heartbeat, INLINE_LIMIT, JobRequest, JobResponse, Outcome, PROTOCOL,
+    RESULT_SUBJECT, Resources, Stores, WORK_SUBJECT, WorkRequest, from_text, get, put, to_text,
 };
 use anyhow::{Context, Result};
 use async_nats::Client;
@@ -30,6 +31,7 @@ use monitor::Monitor;
 
 const IDLE_WAIT: Duration = Duration::from_millis(500);
 const REPORT_ATTEMPTS: u32 = 3;
+const MAX_MODULES: usize = 32;
 const REPORT_WAIT: Duration = Duration::from_secs(2);
 
 struct Worker {
@@ -38,6 +40,8 @@ struct Worker {
     client: Client,
     stores: Stores,
     monitor: Monitor,
+    /// Python files of the latest batches, by object name.
+    modules: Mutex<HashMap<String, Arc<Vec<u8>>>>,
     jobs_dir: PathBuf,
     environments: Environments,
 }
@@ -91,6 +95,7 @@ async fn main() -> Result<()> {
         client,
         stores,
         monitor,
+        modules: Mutex::default(),
         jobs_dir,
         environments,
     };
@@ -237,13 +242,20 @@ impl Worker {
     /// Runs the job in a temporary folder and stores its output.
     async fn run_job(&self, job: &JobRequest) -> Result<Outcome> {
         let folder = tempfile::tempdir_in(&self.jobs_dir)?;
-        let module = get(&self.stores.jobs, &job.module).await?;
-        tokio::fs::write(folder.path().join("job_module.py"), module).await?;
+        let module = self.module(&job.module).await?;
+        tokio::fs::write(folder.path().join("job_module.py"), &*module).await?;
 
+        let mut contents = Vec::new();
+        if let Some(text) = &job.inline_input {
+            contents.push(from_text(text)?);
+        }
+        for name in &job.inputs {
+            contents.push(get(&self.stores.jobs, name).await?);
+        }
         let mut inputs = Vec::new();
-        for (index, name) in job.inputs.iter().enumerate() {
+        for (index, content) in contents.iter().enumerate() {
             let path = folder.path().join(format!("input-{index}"));
-            tokio::fs::write(&path, get(&self.stores.jobs, name).await?).await?;
+            tokio::fs::write(&path, content).await?;
             inputs.push(path);
         }
 
@@ -286,8 +298,34 @@ impl Worker {
         // Each attempt has its own name, so a slow worker cannot replace an output.
         let name = format!("{}/output-{}", job.job_id, job.attempt);
         let output = tokio::fs::read(folder.path().join("output")).await?;
+        // Masters before version 2 only read outputs from the store.
+        if job.protocol >= 2 && output.len() <= INLINE_LIMIT {
+            return Ok(Outcome::Success {
+                output: String::new(),
+                data: Some(to_text(&output)),
+            });
+        }
         put(&self.stores.outputs, &name, &output).await?;
-        Ok(Outcome::Success { output: name })
+        Ok(Outcome::Success {
+            output: name,
+            data: None,
+        })
+    }
+
+    /// The Python file of a job. All jobs of a batch have the same one, so it is
+    /// only downloaded for the first.
+    async fn module(&self, name: &str) -> Result<Arc<Vec<u8>>> {
+        if let Some(module) = self.modules.lock().unwrap().get(name) {
+            return Ok(module.clone());
+        }
+        let module = Arc::new(get(&self.stores.jobs, name).await?);
+        let mut modules = self.modules.lock().unwrap();
+        // Old batches are not coming back.
+        if modules.len() >= MAX_MODULES {
+            modules.clear();
+        }
+        modules.insert(name.into(), module.clone());
+        Ok(module)
     }
 }
 
