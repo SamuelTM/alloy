@@ -109,6 +109,53 @@ Connections are encrypted. The key in `cluster/worker` can only run jobs, while
 the one in `cluster/master` can send code to every machine. Keep that one to
 yourself.
 
+## Keep it running
+
+A worker that starts before the server waits for it, so the order does not matter.
+
+**Linux.** Save this as `~/.config/systemd/user/alloy-worker.service`, with the
+folder where you put the worker:
+
+```ini
+[Unit]
+Description=alloy worker
+
+[Service]
+WorkingDirectory=%h/alloy
+ExecStart=%h/alloy/alloy-worker node-config.toml
+# Services do not get the PATH of your terminal, where uv usually is.
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Restart=always
+
+[Install]
+WantedBy=default.target
+```
+
+Then start it, now and with the machine:
+
+```bash
+systemctl --user enable --now alloy-worker
+sudo loginctl enable-linger $USER
+```
+
+Without the second command, it only runs while you are logged in.
+
+**Windows.** This starts the worker when you log in:
+
+```bat
+schtasks /create /tn "alloy worker" /sc onlogon /tr "C:\alloy\alloy-worker.exe C:\alloy\node-config.toml"
+```
+
+**The server without Docker.** Get `nats-server` from
+[its releases](https://github.com/nats-io/nats-server/releases). In
+`cluster/server/nats.conf`, put the full path of `cluster/server` in place of
+`/etc/alloy`, and a folder for its data in place of `/data`. Then run it, by hand
+or from a service like the one above:
+
+```bash
+nats-server --config cluster/server/nats.conf
+```
+
 ## Good to know
 
 **Say what each job needs.** `threads`, `ram_mb` and `disk_mb` decide which
