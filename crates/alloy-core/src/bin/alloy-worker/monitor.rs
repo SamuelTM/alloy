@@ -184,9 +184,37 @@ pub fn available_mb() -> Result<u64> {
     Ok(system.available_memory() / MB)
 }
 
+/// Lowers an offer to the memory that the machine can still give. With `shared`,
+/// the GPU takes its memory from the same place as everything else, like on a Mac.
+pub fn cap(mut free: Resources, available_mb: u64, shared: bool) -> Resources {
+    free.ram_mb = free.ram_mb.min(available_mb);
+    if shared {
+        free.vram_mb = free.vram_mb.min(available_mb - free.ram_mb);
+    }
+    free
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn offer_is_capped_to_the_memory_that_is_left() {
+        let free = Resources {
+            ram_mb: 4000,
+            vram_mb: 8000,
+            ..DECLARED
+        };
+        let capped = |available, shared| {
+            let capped = cap(free, available, shared);
+            (capped.ram_mb, capped.vram_mb)
+        };
+        assert_eq!(capped(20_000, true), (4000, 8000));
+        assert_eq!(capped(6000, true), (4000, 2000));
+        assert_eq!(capped(3000, true), (3000, 0));
+        // A card with its own memory does not depend on the RAM.
+        assert_eq!(capped(3000, false), (3000, 8000));
+    }
 
     const DECLARED: Resources = Resources {
         threads: 1,

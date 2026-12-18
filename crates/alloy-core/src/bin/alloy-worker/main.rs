@@ -158,7 +158,7 @@ impl Worker {
     async fn ask_for_job(&self, mut free: Resources) -> Option<JobRequest> {
         // Other programs may be using the memory that the owner offered.
         if let Ok(available) = monitor::available_mb() {
-            free.ram_mb = free.ram_mb.min(available);
+            free = monitor::cap(free, available, cfg!(target_os = "macos"));
         }
         let request = WorkRequest {
             protocol: PROTOCOL,
