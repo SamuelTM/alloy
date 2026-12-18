@@ -2,16 +2,26 @@
 
 import os
 import pty
+import shutil
 import subprocess
 import sys
 import termios
 import threading
 import time
+from pathlib import Path
 
 import alloy
 import pytest
 
-from conftest import MASTER_ACCESS
+from conftest import (
+    MASTER_ACCESS,
+    PORT,
+    WORKER,
+    connect_when_ready,
+    start_server,
+    stop_server,
+    use_port,
+)
 
 ECHO = """
 def run(inputs):
@@ -266,6 +276,33 @@ def run(inputs):
 """
     with pytest.raises(RuntimeError, match="declared 200 MB"):
         next(cluster.map(module(source), [b""], ram_mb=200))
+
+
+def test_worker_waits_for_a_server_that_is_not_there_yet(
+    start_worker, module, tmp_path
+):
+    worker = start_worker()
+    worker.kill()
+    config = Path(worker.args[1])
+    use_port(config.parent, PORT + 1)
+    log = tmp_path / "log"
+    with open(log, "w") as output:
+        worker = subprocess.Popen([WORKER, config], stderr=output)
+    try:
+        wait_until(lambda: "keeps trying" in log.read_text())
+        assert worker.poll() is None
+
+        access = Path(shutil.copytree(MASTER_ACCESS, tmp_path / "master"))
+        use_port(access, PORT + 1)
+        container = start_server(PORT + 1)
+        try:
+            cluster = connect_when_ready(access)
+            assert list(cluster.map(module(ECHO), [b"a"])) == [b"a"]
+        finally:
+            stop_server(container)
+    finally:
+        worker.kill()
+        worker.wait()
 
 
 def test_two_workers_cannot_share_a_folder(start_worker):

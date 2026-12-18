@@ -40,7 +40,7 @@ pub struct Cluster {
 impl Cluster {
     /// Connects with the files that `alloy-setup` created in `folder`.
     pub async fn connect(folder: &Path) -> Result<Arc<Self>> {
-        let client = access::connect(folder).await?;
+        let client = access::connect(folder, false).await?;
         let stores = Stores::create(&client)
             .await
             .context("this key cannot manage the cluster")?;

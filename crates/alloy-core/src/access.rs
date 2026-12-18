@@ -1,6 +1,7 @@
 //! How to reach and enter the cluster. `alloy-setup` creates these files.
 
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 
 use crate::log::log;
 use anyhow::{Context, Result};
@@ -20,7 +21,10 @@ pub struct Access {
 }
 
 /// Connects with the files in `folder`.
-pub async fn connect(folder: &Path) -> Result<Client> {
+///
+/// With `keep_trying`, a server that cannot be reached is not an error: the
+/// connection is made when the server shows up.
+pub async fn connect(folder: &Path, keep_trying: bool) -> Result<Client> {
     let path = folder.join(ACCESS_FILE);
     let text = std::fs::read_to_string(&path).with_context(|| {
         format!(
@@ -30,13 +34,28 @@ pub async fn connect(folder: &Path) -> Result<Client> {
     })?;
     let access: Access =
         toml::from_str(&text).with_context(|| format!("invalid file {}", path.display()))?;
-    ConnectOptions::with_nkey(access.key)
+    let last = Arc::new(Mutex::new(None));
+    let mut options = ConnectOptions::with_nkey(access.key);
+    if keep_trying {
+        options = options.retry_on_initial_connect();
+    }
+    options
         .add_root_certificates(folder.join(CA_FILE))
         .require_tls(true)
-        .event_callback(|event| async move {
-            match event {
-                Event::Connected | Event::Closed => {}
-                event => log(format!("alloy: {event}")),
+        .event_callback(move |event| {
+            let last = last.clone();
+            async move {
+                let mut last = last.lock().unwrap();
+                match event {
+                    Event::Connected => *last = None,
+                    Event::Closed => {}
+                    // While the server is away, the same error comes many times.
+                    event if last.as_ref() != Some(&event.to_string()) => {
+                        log(format!("alloy: {event}"));
+                        *last = Some(event.to_string());
+                    }
+                    _ => {}
+                }
             }
         })
         .connect(&access.url)

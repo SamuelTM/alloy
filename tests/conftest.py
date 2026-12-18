@@ -1,3 +1,4 @@
+import re
 import shutil
 import subprocess
 import sys
@@ -19,27 +20,44 @@ MASTER_ACCESS = FOLDER / "cluster/master"
 WORKER_ACCESS = FOLDER / "cluster/worker"
 
 
+def start_server(port: int) -> str:
+    """Starts NATS in a container, and returns the name of the container."""
+    command = ["docker", "run", "--rm", "--detach"]
+    command += ["--publish", f"127.0.0.1:{port}:4222"]
+    command += ["--volume", f"{FOLDER}/cluster/server:/etc/alloy:ro"]
+    command += ["nats:2", "--config", "/etc/alloy/nats.conf"]
+    return subprocess.check_output(command, text=True).strip()
+
+
+def stop_server(container: str) -> None:
+    subprocess.run(["docker", "kill", container], stdout=subprocess.DEVNULL)
+
+
+def use_port(access: Path, port: int) -> None:
+    path = access / "cluster.toml"
+    path.write_text(re.sub(r":\d+\"", f':{port}"', path.read_text()))
+
+
+def connect_when_ready(access: Path) -> alloy.Cluster:
+    for _ in range(50):
+        try:
+            return alloy.connect(access)
+        except RuntimeError:
+            time.sleep(0.2)
+    return alloy.connect(access)
+
+
 @pytest.fixture(scope="session", autouse=True)
 def server():
     subprocess.run([SETUP, "localhost"], cwd=FOLDER, check=True)
     for access in MASTER_ACCESS, WORKER_ACCESS:
-        path = access / "cluster.toml"
-        path.write_text(path.read_text().replace(":4222", f":{PORT}"))
-    command = ["docker", "run", "--rm", "--detach"]
-    command += ["--publish", f"127.0.0.1:{PORT}:4222"]
-    command += ["--volume", f"{FOLDER}/cluster/server:/etc/alloy:ro"]
-    command += ["nats:2", "--config", "/etc/alloy/nats.conf"]
-    container = subprocess.check_output(command, text=True).strip()
+        use_port(access, PORT)
+    container = start_server(PORT)
     try:
-        for _ in range(50):
-            try:
-                alloy.connect(MASTER_ACCESS)
-                break
-            except RuntimeError:
-                time.sleep(0.2)
+        connect_when_ready(MASTER_ACCESS)
         yield
     finally:
-        subprocess.run(["docker", "kill", container], stdout=subprocess.DEVNULL)
+        stop_server(container)
         shutil.rmtree(FOLDER)
 
 

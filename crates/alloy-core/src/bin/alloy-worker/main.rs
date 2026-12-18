@@ -23,6 +23,7 @@ use alloy_core::protocol::{
 };
 use anyhow::{Context, Result};
 use async_nats::Client;
+use async_nats::connection::State;
 use tokio::task::JoinSet;
 use uuid::Uuid;
 
@@ -76,12 +77,22 @@ async fn main() -> Result<()> {
         config.limits.storage.max_mb,
     )?;
 
-    let client = access::connect(&config.folder).await?;
-    log(format!(
+    // A worker often starts with its machine, before the server can be reached.
+    let client = access::connect(&config.folder, true).await?;
+    let ready = format!(
         "{} is waiting for jobs (alloy {})",
         config.node.name,
         env!("CARGO_PKG_VERSION")
-    ));
+    );
+    let connected = client.connection_state() == State::Connected;
+    log(if connected {
+        ready.clone()
+    } else {
+        format!(
+            "{} cannot reach the server yet, and keeps trying",
+            config.node.name
+        )
+    });
     // They do not exist until the first master connects.
     let stores = loop {
         match Stores::open(&client).await {
@@ -89,6 +100,9 @@ async fn main() -> Result<()> {
             Err(_) => tokio::time::sleep(IDLE_WAIT).await,
         }
     };
+    if !connected {
+        log(ready);
+    }
     let monitor = Monitor::start(config.limits.gpu.max_vram_mb > 0)?;
     let worker = Worker {
         config,
