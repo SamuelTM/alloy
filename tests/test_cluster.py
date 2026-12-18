@@ -105,8 +105,11 @@ def run(inputs):
 def test_timeout(start_worker, cluster, module):
     start_worker()
     source = "def run(inputs):\n    while True: pass\n"
-    with pytest.raises(RuntimeError, match="Timeout"):
+    start = time.monotonic()
+    with pytest.raises(RuntimeError, match="job 0 failed: Timeout"):
         next(cluster.map(module(source), [b""], timeout_s=0.5))
+    # It is not tried again.
+    assert time.monotonic() - start < 1.4
 
 
 def test_job_survives_the_death_of_its_worker(start_worker, cluster, module, tmp_path):

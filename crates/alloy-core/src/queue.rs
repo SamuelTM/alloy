@@ -238,7 +238,11 @@ impl Queue {
                     return None;
                 }
                 let error = format!("{reason:?}: {error}");
-                if reason == FailReason::ResourceLimitExceeded {
+                // These would happen again on any node.
+                if matches!(
+                    reason,
+                    FailReason::ResourceLimitExceeded | FailReason::Timeout
+                ) {
                     let job = self.jobs.remove(&response.job_id)?;
                     return Some((job, Err(format!("failed: {error}"))));
                 }
@@ -485,14 +489,16 @@ mod tests {
     }
 
     #[test]
-    fn exceeding_the_declared_resources_is_final() {
-        let (mut queue, _receiver) = queue_with_job();
-        queue.take(&worker("first", NEEDED), Instant::now());
-        let outcome = Outcome::Failed {
-            reason: FailReason::ResourceLimitExceeded,
-            error: String::new(),
-        };
-        assert!(queue.finish(response(1, outcome), Instant::now()).is_some());
+    fn exceeding_the_declared_resources_or_time_is_final() {
+        for reason in [FailReason::ResourceLimitExceeded, FailReason::Timeout] {
+            let (mut queue, _receiver) = queue_with_job();
+            queue.take(&worker("first", NEEDED), Instant::now());
+            let outcome = Outcome::Failed {
+                reason,
+                error: String::new(),
+            };
+            assert!(queue.finish(response(1, outcome), Instant::now()).is_some());
+        }
     }
 
     #[test]

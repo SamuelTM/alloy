@@ -45,8 +45,8 @@ impl Cluster {
     /// `threads`, `ram_mb` and `disk_mb` are what each job needs. It only goes to
     /// nodes with that much to spare, and fails if it uses more memory.
     /// `vram_mb` is GPU memory. Jobs that do not ask for it do not see the GPU.
-    /// A job that fails, takes longer than `timeout_s` or loses its worker for
-    /// `lease_s` is tried again, up to 3 times in total.
+    /// A job that fails or loses its worker for `lease_s` is tried again, up to 3
+    /// times in total. One that takes longer than `timeout_s` fails at once.
     /// With `resume`, outputs are kept for a week, and jobs with the same module,
     /// packages and input are not run again. Use it to continue after a crash.
     #[pyo3(signature = (module, inputs, *, env = None, threads = 1, ram_mb = 512, vram_mb = 0, disk_mb = 100, timeout_s = 3600.0, lease_s = 30.0, resume = false))]

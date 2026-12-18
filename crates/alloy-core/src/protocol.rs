@@ -153,6 +153,7 @@ pub enum Outcome {
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum FailReason {
     Exception,
+    /// The job ran for longer than it declared. It is not tried again.
     Timeout,
     /// The job used more than it declared. It would do so on any node.
     ResourceLimitExceeded,

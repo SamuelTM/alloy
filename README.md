@@ -124,7 +124,8 @@ Intel cards on Linux are supported but were never tried on a real machine.
 the same script again and it continues from where it stopped.
 
 **When things go wrong.** A job that fails or loses its machine is tried up to three
-times. If no machine can take it, it waits, and alloy tells you why.
+times, on another machine if there is one. A job that runs out of time or memory
+fails at once. If no machine can take it, it waits, and alloy tells you why.
 
 ## Working on alloy
 
