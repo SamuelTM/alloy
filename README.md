@@ -102,7 +102,7 @@ again. Your settings and keys stay. Use the same version on every machine.
 install the file `alloy-...whl` for its system from the same release:
 
 ```bash
-uv pip install alloy-0.3.0-cp310-abi3-win_amd64.whl
+uv pip install alloy-0.4.0-cp310-abi3-win_amd64.whl
 ```
 
 Connections are encrypted. The key in `cluster/worker` can only run jobs, while
