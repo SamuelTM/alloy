@@ -34,7 +34,7 @@ jobs:
         run: |
           name="nats-server-$NATS_VERSION-windows-amd64"
           curl -sSLo nats.zip "https://github.com/nats-io/nats-server/releases/download/$NATS_VERSION/$name.zip"
-          unzip -q nats.zip -d "$RUNNER_TEMP"
+          7z x -y -o"$RUNNER_TEMP" nats.zip > /dev/null
           echo "ALLOY_TEST_NATS=$RUNNER_TEMP\\$name\\nats-server.exe" >> "$GITHUB_ENV"
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test
