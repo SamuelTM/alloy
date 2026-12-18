@@ -232,6 +232,9 @@ cargo build --release --target wasm32-unknown-unknown --manifest-path examples/p
 .venv/bin/python examples/primes/demo.py
 ```
 
+[examples/fractal](examples/fractal) draws a picture, one tile per job, and says
+how many tiles each machine drew. Build it the same way, then run its `demo.py`.
+
 A machine refuses these jobs with `enabled = false` in `[engines.wasm]`.
 
 **See which machine ran a job.** Keep what `map` returns, and after each result

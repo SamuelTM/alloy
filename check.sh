@@ -7,8 +7,10 @@ export PYTHONDONTWRITEBYTECODE=1
 cargo fmt --all --check
 cargo clippy -q --workspace --all-targets -- -D warnings
 cargo test -q
-(cd examples/primes && cargo fmt --check &&
-    cargo clippy -q --target wasm32-unknown-unknown -- -D warnings)
+for example in fractal primes; do
+    (cd examples/$example && cargo fmt --check && cargo test -q &&
+        cargo clippy -q --target wasm32-unknown-unknown -- -D warnings)
+done
 cargo build -q
 uv pip install -q pytest playwright --reinstall-package alloy ./crates/alloy-python
 .venv/bin/pytest -q -p no:cacheprovider tests

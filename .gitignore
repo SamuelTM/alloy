@@ -6,5 +6,6 @@
 __pycache__/
 /cluster/
 /mandelbrot.png
+/fractal.png
 /dist/
 .DS_Store

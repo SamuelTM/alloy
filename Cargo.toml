@@ -2,5 +2,5 @@
 members = ["crates/alloy-core", "crates/alloy-python"]
 default-members = ["crates/alloy-core"]
 # Built for WebAssembly, apart from the rest.
-exclude = ["examples/primes"]
+exclude = ["examples/fractal", "examples/primes"]
 resolver = "3"
