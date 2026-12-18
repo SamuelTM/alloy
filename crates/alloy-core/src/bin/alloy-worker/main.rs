@@ -32,6 +32,9 @@ use environments::Environments;
 use monitor::Monitor;
 
 const IDLE_WAIT: Duration = Duration::from_millis(500);
+/// How many tenths of `IDLE_WAIT` the first connection may take before the worker
+/// says that the server is away.
+const CONNECT_WAITS: u32 = 60;
 const REPORT_ATTEMPTS: u32 = 3;
 const MAX_MODULES: usize = 32;
 const REPORT_WAIT: Duration = Duration::from_secs(2);
@@ -84,7 +87,15 @@ async fn main() -> Result<()> {
         config.node.name,
         env!("CARGO_PKG_VERSION")
     );
-    let connected = client.connection_state() == State::Connected;
+    // The connection is made in the background, and takes a moment.
+    let mut connected = false;
+    for _ in 0..CONNECT_WAITS {
+        connected = client.connection_state() == State::Connected;
+        if connected {
+            break;
+        }
+        tokio::time::sleep(IDLE_WAIT / 10).await;
+    }
     log(if connected {
         ready.clone()
     } else {
