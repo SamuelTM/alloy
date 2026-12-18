@@ -36,6 +36,10 @@ pub struct Job {
     /// Object where the output is kept for later batches.
     pub save_as: Option<String>,
     failures: u32,
+    /// Session of the worker that has the job, or had it last.
+    holder: Option<String>,
+    /// Sessions of the workers where the job failed.
+    failed_on: Vec<String>,
     /// When the current worker is considered lost. `None` while pending.
     deadline: Option<Instant>,
 }
@@ -53,6 +57,8 @@ impl Job {
             sender,
             save_as,
             failures: 0,
+            holder: None,
+            failed_on: Vec::new(),
             deadline: None,
         }
     }
@@ -139,12 +145,27 @@ impl Queue {
             let kind = Kind::of(&self.jobs[id].request);
             kind.can_run_on(&work.free, work.allow_install)
                 && !self.refused(&work.session, &kind, now)
+                && !self.better_elsewhere(&self.jobs[id], &kind, &work.session, now)
         })?;
         let id = self.pending.remove(position)?;
         let job = self.jobs.get_mut(&id)?;
         job.request.attempt += 1;
+        job.holder = Some(work.session.clone());
         job.deadline = Some(job.lease_end(now));
         Some(job.request.clone())
+    }
+
+    /// Whether the job failed on this worker and another one has not tried it yet.
+    /// The cause may be the machine, like a missing package.
+    fn better_elsewhere(&self, job: &Job, kind: &Kind, session: &str, now: Instant) -> bool {
+        let failed_on = |session: &str| job.failed_on.iter().any(|failed| failed == session);
+        failed_on(session)
+            && self.workers.iter().any(|(other, worker)| {
+                !failed_on(other)
+                    && worker.at + WORKER_TIMEOUT > now
+                    && kind.can_run_on(&worker.limits, worker.allow_install)
+                    && !self.refused(other, kind, now)
+            })
     }
 
     fn refused(&self, session: &str, kind: &Kind, now: Instant) -> bool {
@@ -255,6 +276,7 @@ impl Queue {
     fn fail(&mut self, id: &str, error: String) -> Option<Finished> {
         let job = self.jobs.get_mut(id)?;
         job.failures += 1;
+        job.failed_on.extend(job.holder.clone());
         if job.failures < MAX_ATTEMPTS {
             self.put_back(id);
             return None;
@@ -489,6 +511,35 @@ mod tests {
                 .take(&worker("first", NEEDED), start + LEASE)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn failed_job_goes_to_a_worker_that_has_not_tried_it() {
+        let (mut queue, _receiver) = queue_with_job();
+        let now = Instant::now();
+        let (first, second) = (worker("first", NEEDED), worker("second", NEEDED));
+        // The second worker is busy, but it is there.
+        let mut busy = worker("second", NEEDED);
+        busy.free = Resources::default();
+        queue.take(&busy, now);
+
+        queue.take(&first, now);
+        assert!(queue.finish(response(1, failure()), now).is_none());
+        assert!(queue.take(&first, now).is_none());
+        assert_eq!(queue.take(&second, now).unwrap().attempt, 2);
+
+        // When all of them failed, or the others left, any worker may try again.
+        let mut failed = response(2, failure());
+        failed.session = "second".into();
+        assert!(queue.finish(failed, now).is_none());
+        assert!(queue.take(&first, now).is_some());
+        assert!(queue.finish(response(3, failure()), now).is_some());
+
+        let (mut queue, _receiver) = queue_with_job();
+        queue.take(&busy, now);
+        queue.take(&first, now);
+        assert!(queue.finish(response(1, failure()), now).is_none());
+        assert!(queue.take(&first, now + WORKER_TIMEOUT).is_some());
     }
 
     #[test]

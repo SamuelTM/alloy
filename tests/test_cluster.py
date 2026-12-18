@@ -88,6 +88,20 @@ def test_failure_raises_and_the_batch_goes_on(start_worker, cluster, module):
     assert next(batch) == b"good"
 
 
+def test_job_that_fails_on_one_node_runs_on_another(start_worker, cluster, module):
+    start_worker(), start_worker()
+    time.sleep(1)
+    # Each worker runs its jobs below its own folder.
+    source = """
+import os, time
+def run(inputs):
+    assert "worker-0" not in os.getcwd(), "broken node"
+    time.sleep(0.3)
+    return b"ok"
+"""
+    assert list(cluster.map(module(source), [b""] * 8)) == [b"ok"] * 8
+
+
 def test_timeout(start_worker, cluster, module):
     start_worker()
     source = "def run(inputs):\n    while True: pass\n"
