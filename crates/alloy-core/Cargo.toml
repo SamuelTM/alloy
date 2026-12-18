@@ -25,4 +25,9 @@ uuid = { version = "1.29.3", features = ["v4"] }
 libc = "0.2.191"
 
 [target."cfg(windows)".dependencies]
-windows-sys = { version = "0.61.2", features = ["Win32_System_Performance"] }
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Security",
+    "Win32_System_JobObjects",
+    "Win32_System_Performance",
+    "Win32_System_Threading",
+] }

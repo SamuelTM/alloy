@@ -113,6 +113,8 @@ pub async fn run(
     let mut child = command
         .spawn()
         .with_context(|| format!("could not start {}", python.display()))?;
+    #[cfg(windows)]
+    let _processes = windows::JobObject::hold(&child)?;
     // `wait` would close it, and the runner takes that as the worker dying.
     let _stdin = child.stdin.take();
     // It has the other end of the channel, which must close if the job dies.
@@ -183,7 +185,8 @@ fn lower_priority(command: &mut Command) {
     }
 }
 
-/// Kills the process and, on Unix, everything it started.
+/// Kills the process and, on Unix, everything it started. On Windows, the rest dies
+/// with the `JobObject`.
 async fn kill(child: &mut Child) -> Result<()> {
     #[cfg(unix)]
     if let Some(pid) = child.id() {
@@ -198,4 +201,57 @@ async fn kill(child: &mut Child) -> Result<()> {
 pub fn last_chars(text: &str, count: usize) -> String {
     let skip = text.chars().count().saturating_sub(count);
     text.chars().skip(skip).collect()
+}
+
+#[cfg(windows)]
+mod windows {
+    use std::ptr::null;
+
+    use anyhow::{Context, Result, ensure};
+    use tokio::process::Child;
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+        SetInformationJobObject,
+    };
+
+    /// Holds a process and everything it starts. Windows kills them all when this
+    /// is dropped, or when the worker dies.
+    pub struct JobObject(HANDLE);
+
+    // SAFETY: Windows lets any thread use and close the handle.
+    unsafe impl Send for JobObject {}
+
+    impl JobObject {
+        // shortcut: a process that the job starts before this call would stay out.
+        // Python takes much longer to start than this takes to be called.
+        pub fn hold(child: &Child) -> Result<Self> {
+            let process = child.raw_handle().context("the job has no process")?;
+            // SAFETY: the struct only has numbers, and all pointers are valid.
+            unsafe {
+                let job = Self(CreateJobObjectW(null(), null()));
+                let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+                limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                let held = !job.0.is_null()
+                    && SetInformationJobObject(
+                        job.0,
+                        JobObjectExtendedLimitInformation,
+                        (&raw const limits).cast(),
+                        size_of_val(&limits) as u32,
+                    ) != 0
+                    && AssignProcessToJobObject(job.0, process as HANDLE) != 0;
+                let error = std::io::Error::last_os_error();
+                ensure!(held, "could not hold the processes of the job: {error}");
+                Ok(job)
+            }
+        }
+    }
+
+    impl Drop for JobObject {
+        fn drop(&mut self) {
+            // SAFETY: the handle is closed once. Closing a null one only fails.
+            unsafe { CloseHandle(self.0) };
+        }
+    }
 }

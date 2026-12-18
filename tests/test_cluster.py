@@ -305,6 +305,21 @@ def test_worker_waits_for_a_server_that_is_not_there_yet(
         worker.wait()
 
 
+def test_processes_started_by_a_job_die_with_it(start_worker, cluster, module, tmp_path):
+    start_worker()
+    pid_file = tmp_path / "pid"
+    source = f"""
+import subprocess, sys, time
+def run(inputs):
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(600)"])
+    open({str(pid_file)!r}, "w").write(str(child.pid))
+    time.sleep(600)
+"""
+    with pytest.raises(RuntimeError, match="Timeout"):
+        next(cluster.map(module(source), [b""], timeout_s=2))
+    wait_until(lambda: not is_running(int(pid_file.read_text())), seconds=3)
+
+
 def test_two_workers_cannot_share_a_folder(start_worker):
     first = start_worker()
     config = first.args[1]
