@@ -16,8 +16,8 @@ use std::time::{Duration, Instant};
 use alloy_core::access;
 use alloy_core::log::log;
 use alloy_core::protocol::{
-    HEARTBEAT_SUBJECT, Heartbeat, JobRequest, JobResponse, Outcome, RESULT_SUBJECT, Resources,
-    Stores, WORK_SUBJECT, WorkRequest, get, put,
+    HEARTBEAT_SUBJECT, Heartbeat, JobRequest, JobResponse, Outcome, PROTOCOL, RESULT_SUBJECT,
+    Resources, Stores, WORK_SUBJECT, WorkRequest, get, put,
 };
 use anyhow::{Context, Result};
 use async_nats::Client;
@@ -128,6 +128,7 @@ impl Worker {
             free.ram_mb = free.ram_mb.min(available);
         }
         let request = WorkRequest {
+            protocol: PROTOCOL,
             worker: self.config.node.name.clone(),
             session: self.session.clone(),
             limits: self.config.resources(),

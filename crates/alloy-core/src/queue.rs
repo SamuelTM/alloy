@@ -275,7 +275,7 @@ impl Queue {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::EnvironmentRef;
+    use crate::protocol::{EnvironmentRef, PROTOCOL};
 
     const LEASE: Duration = Duration::from_secs(30);
     const NEEDED: Resources = Resources {
@@ -288,6 +288,7 @@ mod tests {
     fn queue_with_job() -> (Queue, mpsc::UnboundedReceiver<(usize, Output)>) {
         let (sender, receiver) = mpsc::unbounded_channel();
         let request = JobRequest {
+            protocol: PROTOCOL,
             job_id: "a".into(),
             attempt: 0,
             module: String::new(),
@@ -304,6 +305,7 @@ mod tests {
 
     fn worker(session: &str, free: Resources) -> WorkRequest {
         WorkRequest {
+            protocol: PROTOCOL,
             worker: session.into(),
             session: session.into(),
             limits: free,
@@ -430,6 +432,19 @@ mod tests {
     fn offers_of_older_workers_have_no_gpu() {
         let offer = r#"{"threads": 1, "ram_mb": 100, "disk_mb": 100}"#;
         assert_eq!(serde_json::from_str::<Resources>(offer).unwrap(), NEEDED);
+    }
+
+    #[test]
+    fn programs_older_than_the_version_field_have_version_1() {
+        let request = r#"{"worker": "", "session": "", "allow_install": false,
+            "limits": {"threads": 1, "ram_mb": 1, "disk_mb": 1},
+            "free": {"threads": 1, "ram_mb": 1, "disk_mb": 1}}"#;
+        assert_eq!(
+            serde_json::from_str::<WorkRequest>(request)
+                .unwrap()
+                .protocol,
+            1
+        );
     }
 
     #[test]

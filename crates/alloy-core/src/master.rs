@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -15,8 +15,8 @@ use uuid::Uuid;
 use crate::access;
 use crate::environment::hash;
 use crate::protocol::{
-    EnvironmentRef, HEARTBEAT_SUBJECT, Heartbeat, JobRequest, JobResponse, RESULT_SUBJECT, Stores,
-    WORK_SUBJECT, WorkRequest, get, put,
+    EnvironmentRef, HEARTBEAT_SUBJECT, Heartbeat, JobRequest, JobResponse, PROTOCOL,
+    RESULT_SUBJECT, Stores, WORK_SUBJECT, WorkRequest, get, put,
 };
 use crate::queue::{Finished, Job, JobOptions, Output, Queue};
 
@@ -96,6 +96,7 @@ impl Cluster {
             let input_name = format!("{job_id}/input");
             put(&self.stores.jobs, &input_name, input).await?;
             let request = JobRequest {
+                protocol: PROTOCOL,
                 job_id,
                 attempt: 0,
                 module: module_name.clone(),
@@ -149,12 +150,25 @@ impl Batch {
 }
 
 async fn hand_out_jobs(mut requests: Subscriber, client: Client, queue: Arc<Mutex<Queue>>) {
+    let mut warned = HashSet::new();
     while let Some(message) = requests.next().await {
         let Some(reply) = message.reply else { continue };
         let Some(work) = parse::<WorkRequest>(&message.payload) else {
             continue;
         };
-        let request = queue.lock().unwrap().take(&work, Instant::now());
+        // It would misread the jobs, or this master would misread its answers.
+        let request = if work.protocol == PROTOCOL {
+            queue.lock().unwrap().take(&work, Instant::now())
+        } else {
+            if warned.insert(work.session) {
+                log(format!(
+                    "alloy: {} gets no jobs, because it runs another version of alloy. \
+                     Use the same version on every machine",
+                    work.worker
+                ));
+            }
+            None
+        };
         let body = serde_json::to_vec(&request).expect("job requests are valid JSON");
         if let Err(error) = client.publish(reply, body.into()).await {
             log(format!("alloy: could not hand out a job: {error}"));

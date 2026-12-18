@@ -25,6 +25,14 @@ pub const RESULT_SUBJECT: &str = "alloy.results";
 /// A worker publishes a `Heartbeat` here while it works on a job.
 pub const HEARTBEAT_SUBJECT: &str = "alloy.heartbeat";
 
+/// Version of these messages. It changes when an older program would misread them.
+pub const PROTOCOL: u32 = 2;
+
+/// Programs older than the version field do not send it.
+fn first_protocol() -> u32 {
+    1
+}
+
 /// What a job needs, or what a node gives.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Resources {
@@ -65,6 +73,8 @@ impl Resources {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct WorkRequest {
+    #[serde(default = "first_protocol")]
+    pub protocol: u32,
     /// Name that the owner gave to the node.
     pub worker: String,
     /// Changes every time the worker starts.
@@ -86,6 +96,9 @@ pub struct EnvironmentRef {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct JobRequest {
+    /// Version of the master. The worker talks to an older one in the old way.
+    #[serde(default = "first_protocol")]
+    pub protocol: u32,
     pub job_id: String,
     /// Counts how many times the job was handed out, starting at 1.
     pub attempt: u32,
