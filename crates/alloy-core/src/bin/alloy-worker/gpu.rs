@@ -177,28 +177,32 @@ mod linux {
     /// The job takes amounts of memory that only this worker knows, so it is the only
     /// process that grows by exactly that much each time.
     pub fn identify(mut job: UnixStream) -> Result<u32> {
-        let found = watch_growth(&mut job);
+        job.set_read_timeout(Some(Duration::from_secs(20)))?;
+        let found = watch_growth(&mut job, read_nvidia);
         // Lets the job go on, whether it was found or not.
         job.write_all(&[0])?;
         found
     }
 
-    fn watch_growth(job: &mut UnixStream) -> Result<u32> {
-        job.set_read_timeout(Some(Duration::from_secs(20)))?;
-        let wait = |job: &mut UnixStream| -> Result<()> {
+    /// `read` tells how much GPU memory each process uses.
+    fn watch_growth<Job: Read + Write>(
+        job: &mut Job,
+        mut read: impl FnMut() -> Result<Usage>,
+    ) -> Result<u32> {
+        let wait = |job: &mut Job| -> Result<()> {
             let mut answer = [0];
             job.read_exact(&mut answer)?;
             ensure!(answer == *b"y", "the job could not use CUDA");
             Ok(())
         };
         wait(job)?;
-        let mut before = read_nvidia()?;
+        let mut before = read()?;
         let mut found: Option<HashSet<u32>> = None;
         for random in &Uuid::new_v4().as_bytes()[..3] {
             let chunks = 10 + random % 50;
             job.write_all(&[chunks])?;
             wait(job)?;
-            let after = read_nvidia()?;
+            let after = read()?;
             let growth = u64::from(chunks) << 21;
             let mut matches: HashSet<u32> = after
                 .iter()
@@ -218,7 +222,72 @@ mod linux {
 
     #[cfg(test)]
     mod tests {
+        use std::cell::RefCell;
+
         use super::*;
+
+        /// The other end of the channel: a job that takes the memory it is asked to.
+        struct FakeJob<'a> {
+            answer: u8,
+            taken_mb: &'a RefCell<u64>,
+        }
+
+        impl Read for FakeJob<'_> {
+            fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+                buffer[0] = self.answer;
+                Ok(1)
+            }
+        }
+
+        impl Write for FakeJob<'_> {
+            fn write(&mut self, chunks: &[u8]) -> std::io::Result<usize> {
+                *self.taken_mb.borrow_mut() += 2 * u64::from(chunks[0]);
+                Ok(1)
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        /// Runs the search with a job as process 7. `others` gives the memory in MB
+        /// of other processes, from what the job has taken so far.
+        fn search(answer: u8, others: impl Fn(u64) -> Vec<(u32, u64)>) -> Result<u32> {
+            let taken_mb = RefCell::new(0);
+            let mut job = FakeJob {
+                answer,
+                taken_mb: &taken_mb,
+            };
+            watch_growth(&mut job, || {
+                let taken = *taken_mb.borrow();
+                let mut usage = Usage::from([(7, (100 + taken) << 20)]);
+                usage.extend(others(taken).into_iter().map(|(pid, mb)| (pid, mb << 20)));
+                Ok(usage)
+            })
+        }
+
+        #[test]
+        fn job_is_found_among_other_processes() {
+            assert_eq!(search(b'y', |_| vec![]).unwrap(), 7);
+            // One process does not change, and another grows on its own.
+            assert_eq!(
+                search(b'y', |taken| vec![(8, 500), (9, taken / 3)]).unwrap(),
+                7
+            );
+        }
+
+        #[test]
+        fn job_is_not_guessed() {
+            // Another process grows exactly like the job.
+            let error = search(b'y', |taken| vec![(8, 900 + taken)]).unwrap_err();
+            assert!(error.to_string().contains("2 processes matched"));
+            // The job is not in the list, like in WSL.
+            let hidden = |_| vec![(7, 100)];
+            let error = search(b'y', hidden).unwrap_err();
+            assert!(error.to_string().contains("0 processes matched"));
+            let error = search(b'n', |_| vec![]).unwrap_err();
+            assert!(error.to_string().contains("could not use CUDA"));
+        }
 
         #[test]
         fn nvidia_lines_are_summed_by_process() {
