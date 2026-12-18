@@ -148,7 +148,8 @@ mod tests {
         let page = String::from_utf8(respond("/?from=a-link")).unwrap();
         assert!(page.starts_with("HTTP/1.1 200 OK\r\n"));
         assert!(page.contains("Cross-Origin-Embedder-Policy: require-corp\r\n"));
-        assert!(page.ends_with("</html>\n"));
+        // A checkout on Windows may end the lines in another way.
+        assert!(page.trim_end().ends_with("</html>"));
         let missing = String::from_utf8(respond("/cluster.toml")).unwrap();
         assert!(missing.starts_with("HTTP/1.1 404 "));
     }
