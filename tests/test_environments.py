@@ -37,7 +37,8 @@ def test_packages_are_installed_once_in_an_isolated_environment(
 ):
     start_worker()  # Cannot install, so it must not get these jobs.
     installer = start_worker(threads=3, allow_install=True)
-    outputs = list(cluster.map(module(SHOW_PACKAGE), [b""] * 5, env=env, ram_mb=100))
+    # On Windows, Python and the program that starts it take more than 100 MB.
+    outputs = list(cluster.map(module(SHOW_PACKAGE), [b""] * 5, env=env, ram_mb=300))
     assert len(set(outputs)) == 1
     version, prefix = outputs[0].decode().split(" ", 1)
     assert version == "2.1.0"
