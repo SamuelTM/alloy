@@ -108,8 +108,9 @@ pub type Finished = (Job, Result<String, String>);
 #[derive(Default)]
 pub struct Queue {
     jobs: HashMap<String, Job>,
+    /// Jobs that wait for a worker, by kind, the oldest kind first.
     /// May still list finished jobs. `take` removes them.
-    pending: VecDeque<String>,
+    pending: Vec<(Kind, VecDeque<String>)>,
     /// Refusals by worker session.
     refusals: HashMap<(String, Kind), Refusal>,
     /// Workers by session.
@@ -118,8 +119,19 @@ pub struct Queue {
 
 impl Queue {
     pub fn push(&mut self, job: Job) {
-        self.pending.push_back(job.request.job_id.clone());
-        self.jobs.insert(job.request.job_id.clone(), job);
+        let id = job.request.job_id.clone();
+        self.pending_of(Kind::of(&job.request))
+            .push_back(id.clone());
+        self.jobs.insert(id, job);
+    }
+
+    fn pending_of(&mut self, kind: Kind) -> &mut VecDeque<String> {
+        let known = self.pending.iter().position(|(other, _)| *other == kind);
+        let position = known.unwrap_or_else(|| {
+            self.pending.push((kind, VecDeque::new()));
+            self.pending.len() - 1
+        });
+        &mut self.pending[position].1
     }
 
     /// Picks the first job that the worker can run now, and starts its lease.
@@ -133,21 +145,38 @@ impl Queue {
         };
         self.workers.insert(work.session.clone(), seen);
 
-        // Forget finished jobs, and batches that nobody is reading anymore.
-        self.pending.retain(|id| match self.jobs.get(id) {
-            Some(job) if job.sender.is_closed() => {
-                self.jobs.remove(id);
-                false
+        // Forget finished jobs, and batches that nobody is reading anymore. Only the
+        // front of each kind is checked, so that this does not grow with the queue.
+        for (_, ids) in &mut self.pending {
+            while let Some(id) = ids.front() {
+                match self.jobs.get(id) {
+                    Some(job) if !job.sender.is_closed() => break,
+                    Some(_) => drop(self.jobs.remove(id)),
+                    None => {}
+                }
+                ids.pop_front();
             }
-            job => job.is_some(),
-        });
-        let position = self.pending.iter().position(|id| {
-            let kind = Kind::of(&self.jobs[id].request);
-            kind.can_run_on(&work.free, work.allow_install)
-                && !self.refused(&work.session, &kind, now)
-                && !self.better_elsewhere(&self.jobs[id], &kind, &work.session, now)
-        })?;
-        let id = self.pending.remove(position)?;
+        }
+        self.pending.retain(|(_, ids)| !ids.is_empty());
+
+        let (group, position) =
+            self.pending
+                .iter()
+                .enumerate()
+                .find_map(|(group, (kind, ids))| {
+                    if !kind.can_run_on(&work.free, work.allow_install)
+                        || self.refused(&work.session, kind, now)
+                    {
+                        return None;
+                    }
+                    let wanted = |id: &String| {
+                        self.jobs.get(id).is_some_and(|job| {
+                            !self.better_elsewhere(job, kind, &work.session, now)
+                        })
+                    };
+                    Some((group, ids.iter().position(wanted)?))
+                })?;
+        let id = self.pending[group].1.remove(position)?;
         let job = self.jobs.get_mut(&id)?;
         job.request.attempt += 1;
         job.holder = Some(work.session.clone());
@@ -180,19 +209,19 @@ impl Queue {
             .retain(|_, worker| worker.at + WORKER_TIMEOUT > now);
         self.refusals.retain(|_, refusal| refusal.until > now);
 
-        let mut stuck: HashMap<Kind, usize> = HashMap::new();
-        for job in self.pending.iter().filter_map(|id| self.jobs.get(id)) {
-            *stuck.entry(Kind::of(&job.request)).or_default() += 1;
-        }
-        stuck.retain(|kind, _| {
+        let stuck = self.pending.iter().filter(|(kind, _)| {
             !self.workers.iter().any(|(session, worker)| {
                 kind.can_run_on(&worker.limits, worker.allow_install)
                     && !self.refused(session, kind, now)
             })
         });
-
-        let (kind, _) = stuck.iter().next()?;
-        let count: usize = stuck.values().sum();
+        let waiting = |ids: &VecDeque<String>| {
+            let jobs = ids.iter().filter_map(|id| self.jobs.get(id));
+            jobs.filter(|job| !job.sender.is_closed()).count()
+        };
+        let stuck: Vec<_> = stuck.map(|(kind, ids)| (kind, waiting(ids))).collect();
+        let count: usize = stuck.iter().map(|(_, count)| count).sum();
+        let (kind, _) = stuck.iter().find(|(_, count)| *count > 0)?;
         let Resources {
             threads,
             ram_mb,
@@ -207,7 +236,7 @@ impl Queue {
         if kind.environment.is_some() {
             text += " and allow_install";
         }
-        let refusal = self.refusals.iter().find(|((_, other), _)| other == kind);
+        let refusal = self.refusals.iter().find(|((_, other), _)| other == *kind);
         if let Some((_, refusal)) = refusal {
             text += &format!(". Refused by {}", refusal.message);
         }
@@ -293,7 +322,8 @@ impl Queue {
     fn put_back(&mut self, id: &str) {
         if let Some(job) = self.jobs.get_mut(id) {
             job.deadline = None;
-            self.pending.push_front(id.into());
+            let kind = Kind::of(&job.request);
+            self.pending_of(kind).push_front(id.into());
         }
     }
 }
@@ -312,8 +342,14 @@ mod tests {
     };
 
     fn queue_with_job() -> (Queue, mpsc::UnboundedReceiver<(usize, Output)>) {
+        queue_with(|_| {})
+    }
+
+    fn queue_with(
+        change: impl FnOnce(&mut JobRequest),
+    ) -> (Queue, mpsc::UnboundedReceiver<(usize, Output)>) {
         let (sender, receiver) = mpsc::unbounded_channel();
-        let request = JobRequest {
+        let mut request = JobRequest {
             protocol: PROTOCOL,
             job_id: "a".into(),
             attempt: 0,
@@ -324,6 +360,7 @@ mod tests {
             timeout_ms: 0,
             lease_ms: LEASE.as_millis() as u64,
         };
+        change(&mut request);
         let mut queue = Queue::default();
         queue.push(Job::new(request, 0, sender, None));
         (queue, receiver)
@@ -442,10 +479,8 @@ mod tests {
 
     #[test]
     fn gpu_job_only_goes_to_nodes_that_give_a_gpu() {
-        let (mut queue, _receiver) = queue_with_job();
+        let (mut queue, _receiver) = queue_with(|request| request.resources.vram_mb = 4000);
         let now = Instant::now();
-        let resources = &mut queue.jobs.get_mut("a").unwrap().request.resources;
-        resources.vram_mb = 4000;
         let with_gpu = Resources {
             vram_mb: 4000,
             ..NEEDED
@@ -475,12 +510,13 @@ mod tests {
 
     #[test]
     fn job_with_packages_only_goes_to_nodes_that_may_install_them() {
-        let (mut queue, _receiver) = queue_with_job();
-        let now = Instant::now();
-        queue.jobs.get_mut("a").unwrap().request.environment = Some(EnvironmentRef {
-            object: String::new(),
-            hash: String::new(),
+        let (mut queue, _receiver) = queue_with(|request| {
+            request.environment = Some(EnvironmentRef {
+                object: String::new(),
+                hash: String::new(),
+            })
         });
+        let now = Instant::now();
         let mut node = worker("first", NEEDED);
         assert!(queue.take(&node, now).is_none());
         assert!(queue.stuck(now).unwrap().contains("allow_install"));
@@ -546,6 +582,22 @@ mod tests {
         queue.take(&first, now);
         assert!(queue.finish(response(1, failure()), now).is_none());
         assert!(queue.take(&first, now + WORKER_TIMEOUT).is_some());
+    }
+
+    #[test]
+    fn handing_out_a_job_does_not_look_at_the_whole_queue() {
+        let (mut queue, _receiver) = queue_with_job();
+        let (sender, _receiver) = mpsc::unbounded_channel();
+        let mut request = queue.jobs["a"].request.clone();
+        for index in 0..30_000 {
+            request.job_id = index.to_string();
+            queue.push(Job::new(request.clone(), index, sender.clone(), None));
+        }
+        let start = Instant::now();
+        while queue.take(&worker("first", NEEDED), start).is_some() {}
+        // Looking at every job each time took about a thousand times longer.
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert!(queue.jobs.values().all(|job| job.deadline.is_some()));
     }
 
     #[test]
