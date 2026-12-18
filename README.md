@@ -76,14 +76,16 @@ You need Docker, Rust, Python 3.10 or newer, and [uv](https://docs.astral.sh/uv)
 
 ## Add more computers
 
-**On the main computer**, create new keys with an address the others can reach,
-and open the server to your network:
+**On the main computer**, tell alloy the address that the others can reach, and
+open the server to your network:
 
 ```bash
-rm -r cluster
 ./target/release/alloy-setup 192.168.0.10
 ALLOY_BIND=0.0.0.0 docker compose up -d --force-recreate
 ```
+
+The keys stay the same. If the address changes later, run these again, and then
+fix the `url` in the `cluster.toml` of each machine.
 
 **On each of the others:**
 

@@ -17,26 +17,33 @@ use rcgen::{
 
 const NODE_CONFIG: &str = include_str!("../../../../node-config.example.toml");
 
+/// Private key of the certificate authority. With it, the address of the server
+/// can change without new keys for every machine.
+const CA_KEY_FILE: &str = "ca-key.pem";
+
 fn main() -> Result<()> {
     let hosts: Vec<String> = std::env::args().skip(1).collect();
     let Some(host) = hosts.first().filter(|host| !host.starts_with('-')) else {
         eprintln!(
             "Usage: alloy-setup HOST [OTHER_HOST...]\n\n\
              Creates the folder `cluster`. HOST is the name or IP address that the machines\n\
-             use to reach this one, or `localhost` to try alloy on a single machine."
+             use to reach this one, or `localhost` to try alloy on a single machine.\n\
+             If the folder exists, only the address changes, and the keys stay."
         );
         std::process::exit(2);
     };
     let root = Path::new("cluster");
-    // New keys would lock out every machine that has the old ones.
+    if root.exists() {
+        return change_address(root, host, &hosts);
+    }
     fs::create_dir(root).context("could not create the folder `cluster`")?;
     let server = root.join("server");
     fs::create_dir(&server)?;
 
-    let (ca, issuer) = create_ca()?;
-    let (certificate, key) = create_server_certificate(&hosts, &issuer)?;
-    fs::write(server.join("server.pem"), certificate)?;
-    write_private(&server.join("server-key.pem"), &key)?;
+    let ca_key = KeyPair::generate()?;
+    let ca = ca_params()?.self_signed(&ca_key)?.pem();
+    write_private(&server.join(CA_KEY_FILE), &ca_key.serialize_pem())?;
+    write_server_certificate(&server, &hosts, ca_key)?;
 
     let master = NatsKey::new_user();
     let worker = NatsKey::new_user();
@@ -62,17 +69,47 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-fn create_ca() -> Result<(String, Issuer<'static, KeyPair>)> {
+/// Gives the server a certificate for other hosts. The keys of the machines stay.
+fn change_address(root: &Path, host: &str, hosts: &[String]) -> Result<()> {
+    let server = root.join("server");
+    let ca_key = fs::read_to_string(server.join(CA_KEY_FILE)).context(
+        "the folder `cluster` exists, but an older alloy-setup created it without what \
+         is needed to change the address. Delete the folder to start over, with new keys",
+    )?;
+    write_server_certificate(&server, hosts, KeyPair::from_pem(&ca_key)?)?;
+    for name in ["master", "worker"] {
+        let path = root.join(name).join(ACCESS_FILE);
+        let mut access: Access = toml::from_str(&fs::read_to_string(&path)?)?;
+        let port = access.url.rsplit(':').next().unwrap_or("4222");
+        access.url = format!("tls://{host}:{port}");
+        write_private(&path, &toml::to_string(&access)?)?;
+    }
+    println!(
+        "The address is now {host}. The keys did not change.\n\
+         - Start the server again, with the new files in cluster/server\n\
+         - In each copy of the folders master and worker, on every machine, change\n  \
+           the address in the `url` of cluster.toml"
+    );
+    Ok(())
+}
+
+fn ca_params() -> Result<CertificateParams> {
     let mut params = CertificateParams::new(Vec::new())?;
     params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
     params
         .distinguished_name
         .push(DnType::CommonName, "alloy cluster");
     params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
-    let key = KeyPair::generate()?;
-    let certificate = params.self_signed(&key)?.pem();
-    // The key is not saved, so nobody can create another server certificate.
-    Ok((certificate, Issuer::new(params, key)))
+    Ok(params)
+}
+
+/// Whoever has the key of the authority can pass for the server, like whoever has
+/// the key of the server. Both stay in the folder of the server.
+fn write_server_certificate(server: &Path, hosts: &[String], ca_key: KeyPair) -> Result<()> {
+    let issuer = Issuer::new(ca_params()?, ca_key);
+    let (certificate, key) = create_server_certificate(hosts, &issuer)?;
+    fs::write(server.join("server.pem"), certificate)?;
+    write_private(&server.join("server-key.pem"), &key)
 }
 
 fn create_server_certificate(
@@ -150,8 +187,10 @@ authorization {{
     )
 }
 
-/// Creates a file that only its owner can read.
+/// Creates a file that only its owner can read, in place of an older one.
 fn write_private(path: &Path, text: &str) -> Result<()> {
+    // An existing file would keep its permissions.
+    let _ = fs::remove_file(path);
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
