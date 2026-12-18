@@ -5,6 +5,7 @@ Without Chrome or the package playwright, these tests are skipped.
 
 import re
 import subprocess
+import threading
 
 import pytest
 
@@ -50,6 +51,30 @@ def page(browser, page_server):
     page.close()
 
 
+def wait_for(page, action):
+    """Calls `action`, which waits for jobs, and returns what it returns.
+
+    The call is in another thread, so that this one keeps answering the program
+    that drives Chrome. When nothing answers it, on Windows, Chrome no longer
+    starts the threads of the jobs, and the jobs never end.
+    """
+    outcome = {}
+
+    def call():
+        try:
+            outcome["value"] = action()
+        except Exception as error:
+            outcome["error"] = error
+
+    thread = threading.Thread(target=call, daemon=True)
+    thread.start()
+    while thread.is_alive():
+        page.wait_for_timeout(50)
+    if "error" in outcome:
+        raise outcome["error"]
+    return outcome["value"]
+
+
 @pytest.fixture
 def start_browser_worker(page):
     def start(threads=1, ram_mb=1000):
@@ -71,29 +96,31 @@ def start_browser_worker(page):
 def test_browser_runs_rust_jobs(start_browser_worker, cluster, primes):
     page = start_browser_worker(threads=2)
     counts = cluster.map(primes, [b"0 500", b"500 1000"], ram_mb=16)
-    assert [int(count) for count in counts] == [95, 73]
+    assert wait_for(page, lambda: [int(count) for count in counts]) == [95, 73]
     playwright.expect(page.locator("#finished")).to_have_text("2 done, 0 failed")
     # Chrome shares the memory of a job, which the page then measures at any time.
     assert "share" not in page.locator("#log").inner_text()
 
 
 def test_browser_says_how_a_job_failed(start_browser_worker, cluster, primes):
-    start_browser_worker()
+    page = start_browser_worker()
     batch = cluster.map(primes, [b"no numbers", b"0 10"], ram_mb=16)
     with pytest.raises(RuntimeError, match="(?s)Exception.*unreachable.*memory in use"):
-        next(batch)
-    assert next(batch) == b"4"
+        wait_for(page, lambda: next(batch))
+    assert wait_for(page, lambda: next(batch)) == b"4"
     # A module in Rust starts with 1 MB of memory or more.
+    small = cluster.map(primes, [b"0 10"], ram_mb=0)
     with pytest.raises(RuntimeError, match="ResourceLimitExceeded"):
-        next(cluster.map(primes, [b"0 10"], ram_mb=0))
+        wait_for(page, lambda: next(small))
 
 
 def test_browser_stops_a_job_at_its_timeout(start_browser_worker, cluster, primes):
-    start_browser_worker()
+    page = start_browser_worker()
     endless = cluster.map(primes, [b"0 4000000000"], ram_mb=16, timeout_s=1)
     with pytest.raises(RuntimeError, match="Timeout"):
-        next(endless)
-    assert next(cluster.map(primes, [b"0 10"], ram_mb=16)) == b"4"
+        wait_for(page, lambda: next(endless))
+    quick = cluster.map(primes, [b"0 10"], ram_mb=16)
+    assert wait_for(page, lambda: next(quick)) == b"4"
 
 
 def test_browser_only_takes_what_its_owner_gives(start_browser_worker, cluster, primes, wait_for_error):
