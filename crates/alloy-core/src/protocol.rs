@@ -146,6 +146,9 @@ pub enum Outcome {
     /// The node is to blame. Another one may be able to run the job.
     Rejected {
         error: String,
+        /// The cause may be gone soon, like a download that stalled.
+        #[serde(default)]
+        transient: bool,
     },
 }
 

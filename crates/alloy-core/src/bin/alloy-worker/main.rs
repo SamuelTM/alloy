@@ -151,14 +151,13 @@ impl Worker {
             error = self.send_heartbeats(job) => Err(error),
         };
         // Errors from the job itself are part of the outcome. The others are problems
-        // of this node, and the job may run elsewhere.
-        let outcome = result.unwrap_or_else(|error| Outcome::Rejected {
-            error: process::last_chars(&format!("{error:#}"), process::MAX_ERROR_CHARS),
-        });
+        // of this node, and the job may run elsewhere. Those that get here come from
+        // the network or the disk, and may not happen again.
+        let outcome = result.unwrap_or_else(|error| rejected(error, true));
         let status = match &outcome {
             Outcome::Success { .. } => "done".into(),
             Outcome::Failed { reason, .. } => format!("failed ({reason:?})"),
-            Outcome::Rejected { error } => format!("rejected: {error}"),
+            Outcome::Rejected { error, .. } => format!("rejected: {error}"),
         };
         log(format!(
             "{} {status} in {:.1?}",
@@ -215,7 +214,10 @@ impl Worker {
             let prepared = self
                 .environments
                 .prepare(&env.hash, job.resources.disk_mb, bundle);
-            environment = Some(prepared.await.context("ENV_SETUP_FAILED")?);
+            environment = match prepared.await.context("ENV_SETUP_FAILED") {
+                Ok(environment) => Some(environment),
+                Err(error) => return Ok(rejected(error, false)),
+            };
         }
         let python = match &environment {
             Some(environment) => &environment.python,
@@ -230,7 +232,11 @@ impl Worker {
             self.config.limits.cpu.priority,
             self.monitor.clone(),
         )
-        .await?;
+        .await;
+        let result = match result {
+            Ok(result) => result,
+            Err(error) => return Ok(rejected(error, false)),
+        };
         if let Err(failure) = result {
             return Ok(Outcome::Failed {
                 reason: failure.reason,
@@ -243,5 +249,12 @@ impl Worker {
         let output = tokio::fs::read(folder.path().join("output")).await?;
         put(&self.stores.outputs, &name, &output).await?;
         Ok(Outcome::Success { output: name })
+    }
+}
+
+fn rejected(error: anyhow::Error, transient: bool) -> Outcome {
+    Outcome::Rejected {
+        error: process::last_chars(&format!("{error:#}"), process::MAX_ERROR_CHARS),
+        transient,
     }
 }

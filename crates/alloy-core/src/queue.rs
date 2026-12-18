@@ -14,6 +14,8 @@ use crate::protocol::{
 const MAX_ATTEMPTS: u32 = 3;
 /// How long a worker is not offered a kind of job that it refused.
 const REFUSAL_TIME: Duration = Duration::from_secs(10 * 60);
+/// The same, when the cause of the refusal may be gone soon.
+const RETRY_TIME: Duration = Duration::from_secs(15);
 /// A worker that has not asked for work for this long is considered gone.
 const WORKER_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -277,10 +279,10 @@ impl Queue {
                 }
                 self.fail(&response.job_id, error)
             }
-            Outcome::Rejected { error } => {
+            Outcome::Rejected { error, transient } => {
                 let kind = Kind::of(&job.request);
                 let refusal = Refusal {
-                    until: now + REFUSAL_TIME,
+                    until: now + if transient { RETRY_TIME } else { REFUSAL_TIME },
                     message: format!("{}: {error}", response.worker),
                 };
                 let current = job.request.attempt == response.attempt && job.deadline.is_some();
@@ -454,6 +456,7 @@ mod tests {
             assert!(queue.take(&first, later).is_some());
             let rejected = Outcome::Rejected {
                 error: "no python".into(),
+                transient: false,
             };
             assert!(queue.finish(response(attempt, rejected), later).is_none());
             assert!(queue.take(&first, later).is_none());
@@ -462,6 +465,21 @@ mod tests {
         assert!(queue.stuck(later).unwrap().contains("no python"));
         assert!(queue.take(&second, later).is_some());
         assert!(queue.stuck(later).is_none());
+    }
+
+    #[test]
+    fn worker_with_a_passing_problem_gets_the_job_again_soon() {
+        let (mut queue, _receiver) = queue_with_job();
+        let now = Instant::now();
+        let first = worker("first", NEEDED);
+        queue.take(&first, now);
+        let rejected = Outcome::Rejected {
+            error: "the download stalled".into(),
+            transient: true,
+        };
+        assert!(queue.finish(response(1, rejected), now).is_none());
+        assert!(queue.take(&first, now + RETRY_TIME / 2).is_none());
+        assert_eq!(queue.take(&first, now + RETRY_TIME).unwrap().attempt, 2);
     }
 
     #[test]
