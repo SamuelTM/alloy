@@ -1,11 +1,9 @@
 """Needs Docker and the worker built. See the README."""
 
 import os
-import pty
 import shutil
 import subprocess
 import sys
-import termios
 import threading
 import time
 from pathlib import Path
@@ -28,14 +26,17 @@ def run(inputs):
     return open(inputs[0], "rb").read()
 """
 
-ECHO_WITH_WORKER = """
-import os, time
+# Jobs run below the folder of their worker, which has its name.
+WORKER_NAME = "__import__('pathlib').Path.cwd().parents[2].name"
+
+ECHO_WITH_WORKER = f"""
+import time
 
 def run(inputs):
     data = open(inputs[0], "rb").read()
     if data == b"slow":
         time.sleep(1)
-    return data + b" " + str(os.getppid()).encode()
+    return data + b" " + {WORKER_NAME}.encode()
 """
 
 FAIL_ON_BAD = """
@@ -60,6 +61,10 @@ def run(inputs):
 
 
 def is_running(pid: int) -> bool:
+    if os.name == "nt":
+        # There, `os.kill` would end the process.
+        command = ["tasklist", "/fi", f"PID eq {pid}", "/fo", "csv", "/nh"]
+        return f'"{pid}"' in subprocess.run(command, capture_output=True, text=True).stdout
     try:
         os.kill(pid, 0)
         return True
@@ -240,10 +245,10 @@ def run(inputs):
 
 def test_job_goes_to_the_node_where_it_fits(start_worker, cluster, module):
     start_worker(ram_mb=200)
-    big = start_worker(ram_mb=1000)
-    source = "import os\ndef run(inputs): return str(os.getppid()).encode()\n"
+    start_worker(ram_mb=1000)
+    source = f"def run(inputs): return {WORKER_NAME}.encode()\n"
     outputs = cluster.map(module(source), [b""] * 5, ram_mb=600)
-    assert set(outputs) == {str(big.pid).encode()}
+    assert set(outputs) == {b"worker-1"}
 
 
 def test_only_jobs_that_ask_for_the_gpu_see_it(
@@ -251,14 +256,14 @@ def test_only_jobs_that_ask_for_the_gpu_see_it(
 ):
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0")
     start_worker()
-    with_gpu = start_worker(vram_mb=8000)
-    source = """
+    start_worker(vram_mb=8000)
+    source = f"""
 import os
 def run(inputs):
-    return f"{os.getppid()} {os.environ['CUDA_VISIBLE_DEVICES']}".encode()
+    return f"{{{WORKER_NAME}}} {{os.environ['CUDA_VISIBLE_DEVICES']}}".encode()
 """
     outputs = set(cluster.map(module(source), [b""] * 5, vram_mb=4000))
-    assert outputs == {f"{with_gpu.pid} 0".encode()}
+    assert outputs == {b"worker-1 0"}
 
     outputs = cluster.map(module(source), [b""] * 5)
     assert {output.split()[1] for output in outputs} == {b"-1"}
@@ -364,7 +369,8 @@ batch = alloy.connect({str(MASTER_ACCESS)!r}).map({str(path)!r}, {inputs!r}, res
 next(batch), next(batch)
 os.kill(os.getpid(), 9)
 """
-    assert subprocess.run([sys.executable, "-c", script]).returncode == -9
+    # Windows gives the number back as it is.
+    assert subprocess.run([sys.executable, "-c", script]).returncode in (-9, 9)
 
     assert list(cluster.map(path, inputs, resume=True)) == inputs
     runs = log.read_text().splitlines()
@@ -379,7 +385,11 @@ os.kill(os.getpid(), 9)
     assert len(log.read_text().splitlines()) == total + 6
 
 
+@pytest.mark.skipif(os.name == "nt", reason="needs a Unix terminal")
 def test_paused_terminal_does_not_stop_the_worker(start_worker, cluster, module):
+    import pty
+    import termios
+
     # Selecting text in a Windows console pauses the program the same way.
     controller, terminal = pty.openpty()
     termios.tcflow(terminal, termios.TCOOFF)

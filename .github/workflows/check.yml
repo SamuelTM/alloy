@@ -1,0 +1,43 @@
+# Runs the checks on each change. Linux runs all of them, like ./check.sh does on
+# your machine. Windows has no Docker for the server, so it gets the program.
+name: Check
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
+      - run: uv venv
+      - run: ./check.sh
+
+  windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    env:
+      NATS_VERSION: v2.15.4
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
+      - name: Get the NATS server
+        run: |
+          name="nats-server-$NATS_VERSION-windows-amd64"
+          curl -sSLo nats.zip "https://github.com/nats-io/nats-server/releases/download/$NATS_VERSION/$name.zip"
+          unzip -q nats.zip -d "$RUNNER_TEMP"
+          echo "ALLOY_TEST_NATS=$RUNNER_TEMP\\$name\\nats-server.exe" >> "$GITHUB_ENV"
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test
+      - run: cargo build
+      - run: uv venv && uv pip install pytest ./crates/alloy-python
+      - run: .venv/Scripts/pytest -q -p no:cacheprovider tests

@@ -1,3 +1,4 @@
+import os
 import re
 import shutil
 import subprocess
@@ -16,21 +17,38 @@ SETUP = ROOT / "target/debug/alloy-setup"
 # The tests have their own cluster, so that real workers do not take their jobs.
 PORT = 14222
 FOLDER = Path(tempfile.mkdtemp(prefix="alloy-tests-")).resolve()
+# Without it, NATS runs in Docker. Windows machines of GitHub have no Docker for it.
+NATS = os.environ.get("ALLOY_TEST_NATS")
 MASTER_ACCESS = FOLDER / "cluster/master"
 WORKER_ACCESS = FOLDER / "cluster/worker"
 
 
-def start_server(port: int) -> str:
-    """Starts NATS in a container, and returns the name of the container."""
+def start_server(port: int) -> str | subprocess.Popen:
+    """Starts NATS, in a container or with the program in ALLOY_TEST_NATS."""
+    server = FOLDER / "cluster/server"
+    if NATS:
+        # The paths in the configuration are those of the container.
+        data = tempfile.mkdtemp(prefix="alloy-nats-", dir=FOLDER)
+        config = (server / "nats.conf").read_text()
+        config = config.replace("/etc/alloy", server.as_posix())
+        config = config.replace('"/data"', f'"{Path(data).as_posix()}"')
+        path = Path(data, "nats.conf")
+        path.write_text(config)
+        command = [NATS, "--config", path, "--addr", "127.0.0.1", "--port", str(port)]
+        return subprocess.Popen(command, stderr=subprocess.DEVNULL)
     command = ["docker", "run", "--rm", "--detach"]
     command += ["--publish", f"127.0.0.1:{port}:4222"]
-    command += ["--volume", f"{FOLDER}/cluster/server:/etc/alloy:ro"]
+    command += ["--volume", f"{server}:/etc/alloy:ro"]
     command += ["nats:2", "--config", "/etc/alloy/nats.conf"]
     return subprocess.check_output(command, text=True).strip()
 
 
-def stop_server(container: str) -> None:
-    subprocess.run(["docker", "kill", container], stdout=subprocess.DEVNULL)
+def stop_server(server: str | subprocess.Popen) -> None:
+    if isinstance(server, subprocess.Popen):
+        server.kill()
+        server.wait()
+    else:
+        subprocess.run(["docker", "kill", server], stdout=subprocess.DEVNULL)
 
 
 def use_port(access: Path, port: int) -> None:
@@ -58,7 +76,7 @@ def server():
         yield
     finally:
         stop_server(container)
-        shutil.rmtree(FOLDER)
+        shutil.rmtree(FOLDER, ignore_errors=True)
 
 
 CONFIG = """
