@@ -4,9 +4,10 @@
 //! Store, and the messages carry their names, because NATS limits each message to
 //! 1 MB by default.
 
+use std::path::Path;
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use async_nats::Client;
 use async_nats::jetstream::{
     self,
@@ -15,7 +16,8 @@ use async_nats::jetstream::{
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use serde::{Deserialize, Serialize};
-use tokio::io::AsyncReadExt;
+use tokio::fs::File;
+use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::time::timeout;
 
 /// Payloads up to this size travel inside the messages, which takes far fewer
@@ -258,26 +260,62 @@ pub async fn get(store: &ObjectStore, name: &str) -> Result<Vec<u8>> {
 }
 
 /// Returns `None` if the object does not exist.
+pub async fn find(store: &ObjectStore, name: &str) -> Result<Option<Vec<u8>>> {
+    let mut data = Vec::new();
+    let found = download(store, name, &mut data).await?;
+    Ok(found.then_some(data))
+}
+
+/// Uploads a file, without holding it in memory.
+pub async fn put_file(store: &ObjectStore, name: &str, path: &Path) -> Result<()> {
+    retry(RETRY_PAUSE, || async {
+        let mut file = File::open(path).await?;
+        store.put(name, &mut file).await?;
+        Ok(())
+    })
+    .await
+}
+
+/// Downloads an object to a file, without holding it in memory.
+pub async fn get_to_file(store: &ObjectStore, name: &str, path: &Path) -> Result<()> {
+    retry(RETRY_PAUSE, || async {
+        let mut file = File::create(path).await?;
+        let found = download(store, name, &mut file).await?;
+        file.flush().await?;
+        ensure!(found, "{name} does not exist");
+        Ok(())
+    })
+    .await
+}
+
+/// Copies an object to `output`, and returns whether the object exists.
 ///
 /// Fails if the transfer stalls. The client would wait forever, and a job with a
 /// stalled download would keep its lease.
-pub async fn find(store: &ObjectStore, name: &str) -> Result<Option<Vec<u8>>> {
+async fn download(
+    store: &ObjectStore,
+    name: &str,
+    output: &mut (impl AsyncWrite + Unpin),
+) -> Result<bool> {
     let stalled = || format!("the download of {name} stalled");
-    let mut data = Vec::new();
     let mut object = match timeout(STALL_TIMEOUT, store.get(name))
         .await
         .with_context(stalled)?
     {
         Ok(object) => object,
-        Err(error) if error.kind() == GetErrorKind::NotFound => return Ok(None),
+        Err(error) if error.kind() == GetErrorKind::NotFound => return Ok(false),
         Err(error) => return Err(error.into()),
     };
-    while timeout(STALL_TIMEOUT, object.read_buf(&mut data))
-        .await
-        .with_context(stalled)??
-        > 0
-    {}
-    Ok(Some(data))
+    let mut buffer = vec![0; 64 * 1024];
+    loop {
+        let read = timeout(STALL_TIMEOUT, object.read(&mut buffer))
+            .await
+            .with_context(stalled)??;
+        if read == 0 {
+            return Ok(true);
+        }
+        output.write_all(&buffer[..read]).await?;
+    }
 }
 
 #[cfg(test)]

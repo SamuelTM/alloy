@@ -18,7 +18,8 @@ use alloy_core::access;
 use alloy_core::log::log;
 use alloy_core::protocol::{
     HEARTBEAT_SUBJECT, Heartbeat, INLINE_LIMIT, JobRequest, JobResponse, Outcome, PROTOCOL,
-    RESULT_SUBJECT, Resources, Stores, WORK_SUBJECT, WorkRequest, from_text, get, put, to_text,
+    RESULT_SUBJECT, Resources, Stores, WORK_SUBJECT, WorkRequest, from_text, get, get_to_file,
+    put_file, to_text,
 };
 use anyhow::{Context, Result};
 use async_nats::Client;
@@ -245,18 +246,18 @@ impl Worker {
         let module = self.module(&job.module).await?;
         tokio::fs::write(folder.path().join("job_module.py"), &*module).await?;
 
-        let mut contents = Vec::new();
+        // Big inputs and outputs go between the network and the disk in pieces. In
+        // the memory of the worker, they would be outside of what the owner gave.
+        let mut inputs = Vec::new();
+        let mut next_path = || {
+            inputs.push(folder.path().join(format!("input-{}", inputs.len())));
+            inputs.last().unwrap().clone()
+        };
         if let Some(text) = &job.inline_input {
-            contents.push(from_text(text)?);
+            tokio::fs::write(next_path(), from_text(text)?).await?;
         }
         for name in &job.inputs {
-            contents.push(get(&self.stores.jobs, name).await?);
-        }
-        let mut inputs = Vec::new();
-        for (index, content) in contents.iter().enumerate() {
-            let path = folder.path().join(format!("input-{index}"));
-            tokio::fs::write(&path, content).await?;
-            inputs.push(path);
+            get_to_file(&self.stores.jobs, name, &next_path()).await?;
         }
 
         let mut environment = None;
@@ -297,15 +298,16 @@ impl Worker {
 
         // Each attempt has its own name, so a slow worker cannot replace an output.
         let name = format!("{}/output-{}", job.job_id, job.attempt);
-        let output = tokio::fs::read(folder.path().join("output")).await?;
+        let output = folder.path().join("output");
+        let size = tokio::fs::metadata(&output).await?.len();
         // Masters before version 2 only read outputs from the store.
-        if job.protocol >= 2 && output.len() <= INLINE_LIMIT {
+        if job.protocol >= 2 && size <= INLINE_LIMIT as u64 {
             return Ok(Outcome::Success {
                 output: String::new(),
-                data: Some(to_text(&output)),
+                data: Some(to_text(&tokio::fs::read(output).await?)),
             });
         }
-        put(&self.stores.outputs, &name, &output).await?;
+        put_file(&self.stores.outputs, &name, &output).await?;
         Ok(Outcome::Success {
             output: name,
             data: None,
