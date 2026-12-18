@@ -261,6 +261,11 @@ impl Queue {
         Some(wanted)
     }
 
+    /// Whether the job belongs to this master and is not over.
+    pub fn has(&self, job_id: &str) -> bool {
+        self.jobs.contains_key(job_id)
+    }
+
     /// Records a response. Returns the job if it is over.
     pub fn finish(&mut self, response: JobResponse, now: Instant) -> Option<Finished> {
         // Unknown jobs are duplicates or belong to another master.
@@ -646,6 +651,18 @@ mod tests {
         // Looking at every job each time took about a thousand times longer.
         assert!(start.elapsed() < Duration::from_secs(2));
         assert!(queue.jobs.values().all(|job| job.deadline.is_some()));
+    }
+
+    #[test]
+    fn result_that_arrives_twice_counts_once() {
+        let (mut queue, _receiver) = queue_with_job();
+        let now = Instant::now();
+        queue.take(&worker("first", NEEDED), now);
+        for _ in 0..MAX_ATTEMPTS {
+            assert!(queue.has("a"));
+            assert!(queue.finish(response(1, failure()), now).is_none());
+        }
+        assert_eq!(queue.jobs["a"].failures, 1);
     }
 
     #[test]

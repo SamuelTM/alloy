@@ -29,6 +29,8 @@ use environments::Environments;
 use monitor::Monitor;
 
 const IDLE_WAIT: Duration = Duration::from_millis(500);
+const REPORT_ATTEMPTS: u32 = 3;
+const REPORT_WAIT: Duration = Duration::from_secs(2);
 
 struct Worker {
     config: Config,
@@ -177,10 +179,27 @@ impl Worker {
             outcome,
         };
         let body = serde_json::to_vec(&response).expect("responses are valid JSON");
-        if let Err(error) = self.client.publish(RESULT_SUBJECT, body.into()).await {
+        if !self.report(job, body).await {
             // The lease will end, and the job will run again somewhere.
-            log(format!("could not report {}: {error}", job.job_id));
+            log(format!("could not report {}", job.job_id));
         }
+    }
+
+    /// Sends the result until the master confirms it. A result that got lost would
+    /// make the job run again, and count as a failure.
+    async fn report(&self, job: &JobRequest, body: Vec<u8>) -> bool {
+        // Masters before version 2 do not confirm.
+        if job.protocol < 2 {
+            let sent = self.client.publish(RESULT_SUBJECT, body.into());
+            return sent.await.is_ok();
+        }
+        for _ in 0..REPORT_ATTEMPTS {
+            let request = self.client.request(RESULT_SUBJECT, body.clone().into());
+            if let Ok(Ok(_)) = tokio::time::timeout(REPORT_WAIT, request).await {
+                return true;
+            }
+        }
+        false
     }
 
     /// Keeps the lease of the job. Only returns when the job must stop, with the reason.

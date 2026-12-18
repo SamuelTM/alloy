@@ -51,7 +51,8 @@ impl Cluster {
             .await?;
 
         let mut tasks = JoinSet::new();
-        tasks.spawn(collect_results(results, stores.clone(), queue.clone()));
+        let collect = collect_results(results, client.clone(), stores.clone(), queue.clone());
+        tasks.spawn(collect);
         tasks.spawn(renew_leases(heartbeats, client.clone(), queue.clone()));
         tasks.spawn(expire_leases(stores.clone(), queue.clone()));
         tasks.spawn(warn_about_stuck_jobs(queue.clone()));
@@ -217,12 +218,25 @@ async fn warn_about_stuck_jobs(queue: Arc<Mutex<Queue>>) {
     }
 }
 
-async fn collect_results(mut results: Subscriber, stores: Stores, queue: Arc<Mutex<Queue>>) {
+async fn collect_results(
+    mut results: Subscriber,
+    client: Client,
+    stores: Stores,
+    queue: Arc<Mutex<Queue>>,
+) {
     while let Some(message) = results.next().await {
         let Some(response) = parse::<JobResponse>(&message.payload) else {
             continue;
         };
-        let finished = queue.lock().unwrap().finish(response, Instant::now());
+        let (mine, finished) = {
+            let mut queue = queue.lock().unwrap();
+            let mine = queue.has(&response.job_id);
+            (mine, queue.finish(response, Instant::now()))
+        };
+        // The worker sends the result again until its master confirms it.
+        if let (true, Some(reply)) = (mine, message.reply) {
+            let _ = client.publish(reply, "".into()).await;
+        }
         if let Some(job) = finished {
             tokio::spawn(deliver(stores.clone(), job));
         }
