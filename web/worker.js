@@ -1,0 +1,327 @@
+// Asks the master for jobs that fit what this device gives, and runs them.
+//
+// It speaks like the worker in Rust (see protocol.rs), but only runs WebAssembly
+// jobs: each one in a thread of its own, inside the sandbox of the browser.
+
+import { Objm, jetstream, nkeyAuthenticator, wsconnect } from "./nats.js";
+import { OverLimit, PAGE, limit } from "./wasm.js";
+
+const PROTOCOL = 2;
+const WORK_SUBJECT = "alloy.work";
+const RESULT_SUBJECT = "alloy.results";
+const HEARTBEAT_SUBJECT = "alloy.heartbeat";
+const JOBS_BUCKET = "alloy-jobs";
+const OUTPUTS_BUCKET = "alloy-outputs";
+/** Outputs up to this size travel inside the message. */
+const INLINE_LIMIT = 256 * 1024;
+
+const IDLE_WAIT = 500;
+const REQUEST_WAIT = 10_000;
+const REPORT_ATTEMPTS = 3;
+const REPORT_WAIT = 2000;
+const MAX_MODULES = 32;
+const MAX_ERROR_CHARS = 8000;
+/** Jobs use no disk here, so any amount that one declares fits. */
+const DISK_MB = 1_000_000;
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const megabytes = (bytes) => (bytes / 2 ** 20).toFixed(1);
+
+const fromText = (text) => Uint8Array.from(atob(text), (char) => char.charCodeAt(0));
+
+function toText(bytes) {
+  let chars = "";
+  // In pieces, because a call takes a limited number of arguments.
+  for (let at = 0; at < bytes.length; at += 0x8000) {
+    chars += String.fromCharCode(...bytes.subarray(at, at + 0x8000));
+  }
+  return btoa(chars);
+}
+
+const failed = (reason, error) => ({ status: "FAILED", reason, error: error.slice(-MAX_ERROR_CHARS) });
+
+/** The node is to blame, and another one may be able to run the job. */
+const rejected = (error, transient) => ({
+  status: "REJECTED",
+  error: String(error.message ?? error).slice(-MAX_ERROR_CHARS),
+  transient,
+});
+
+async function get(store, name) {
+  const data = await store.getBlob(name);
+  if (!data) throw new Error(`${name} does not exist`);
+  return data;
+}
+
+/**
+ * Connects and takes jobs until `stop` is called. `settings` has `server`, `key`,
+ * `name`, `max_threads` and `max_ram_mb`. `log` gets one line for each event.
+ */
+export async function start(settings, log) {
+  const client = await wsconnect({
+    servers: settings.server,
+    authenticator: nkeyAuthenticator(new TextEncoder().encode(settings.key)),
+    // The server or the network may be away for a long time.
+    maxReconnectAttempts: -1,
+  });
+  // The stores do not exist until the first master connects, so they are not checked.
+  const stores = new Objm(jetstream(client, { checkAPI: false }));
+  const jobs = await stores.open(JOBS_BUCKET, false);
+  const outputs = await stores.open(OUTPUTS_BUCKET, false);
+
+  /** Changes every time the worker starts. */
+  const session = crypto.randomUUID();
+  const limits = { threads: settings.max_threads, ram_mb: settings.max_ram_mb, vram_mb: 0, disk_mb: DISK_MB };
+  /** Each has `job`, and while its module runs: `thread`, `memory` and `size`. */
+  const running = new Set();
+  /** Code of the latest batches by object name, as downloaded and as compiled. */
+  const modules = new Map();
+  const compiled = new Map();
+  /** Whether the page can see the memory of a job while it runs. */
+  let shared = globalThis.crossOriginIsolated === true;
+  const counts = { done: 0, failed: 0 };
+  let stopped = false;
+  let wake = () => {};
+
+  (async () => {
+    for await (const status of client.status()) {
+      if (status.type === "disconnect") log("the connection dropped, trying again");
+      if (status.type === "reconnect") log("connected again");
+    }
+  })();
+
+  async function serve() {
+    while (!stopped) {
+      const job = await askForJob();
+      if (stopped) break;
+      if (job) {
+        const run = { job, size: 0 };
+        running.add(run);
+        handle(run).finally(() => {
+          running.delete(run);
+          wake();
+        });
+        continue;
+      }
+      // Ask again after a while, or as soon as a job frees its resources.
+      await new Promise((resolve) => {
+        wake = resolve;
+        setTimeout(resolve, IDLE_WAIT);
+      });
+    }
+  }
+
+  /** Returns nothing when there is no job that fits or no master to answer. */
+  async function askForJob() {
+    const free = { ...limits };
+    for (const { job } of running) {
+      free.threads = Math.max(free.threads - job.resources.threads, 0);
+      free.ram_mb = Math.max(free.ram_mb - job.resources.ram_mb, 0);
+    }
+    const request = {
+      protocol: PROTOCOL,
+      worker: settings.name,
+      session,
+      limits,
+      allow_install: false,
+      engines: ["wasm"],
+      free,
+    };
+    try {
+      const answer = await client.request(WORK_SUBJECT, JSON.stringify(request), { timeout: REQUEST_WAIT });
+      return answer.json();
+    } catch {
+      return null;
+    }
+  }
+
+  /** Runs the job while keeping its lease, and reports how it went. */
+  async function handle(run) {
+    const { job } = run;
+    const start = performance.now();
+    // Errors that get here come from the network, and may not happen again.
+    const work = runJob(run).catch((error) => rejected(error, true));
+    const outcome = await Promise.race([work, sendHeartbeats(run)]);
+    run.done = true;
+    run.thread?.terminate();
+    if (typeof outcome === "string") {
+      log(`${job.job_id} stopped: ${outcome}`);
+      return;
+    }
+    const status = { SUCCESS: "done", FAILED: `failed (${outcome.reason})`, REJECTED: `rejected: ${outcome.error}` };
+    log(`${job.job_id} ${status[outcome.status]} in ${((performance.now() - start) / 1000).toFixed(1)}s`);
+    counts[outcome.status === "SUCCESS" ? "done" : "failed"] += 1;
+
+    const response = { job_id: job.job_id, attempt: job.attempt, worker: settings.name, session, ...outcome };
+    if (!(await report(job, JSON.stringify(response)))) {
+      // The lease will end, and the job will run again somewhere.
+      log(`could not report ${job.job_id}`);
+    }
+  }
+
+  /** Sends the result until the master confirms it. */
+  async function report(job, body) {
+    // Masters before version 2 do not confirm.
+    if (job.protocol < 2) {
+      client.publish(RESULT_SUBJECT, body);
+      return true;
+    }
+    for (let attempt = 0; attempt < REPORT_ATTEMPTS; attempt++) {
+      try {
+        await client.request(RESULT_SUBJECT, body, { timeout: REPORT_WAIT });
+        return true;
+      } catch {}
+    }
+    return false;
+  }
+
+  /** Keeps the lease of the job. Only returns a reason when the job must stop. */
+  async function sendHeartbeats(run) {
+    const { job } = run;
+    const body = JSON.stringify({ job_id: job.job_id, attempt: job.attempt });
+    const lease = job.lease_ms;
+    let answered = performance.now();
+    for (;;) {
+      await sleep(lease / 3);
+      if (run.done) return;
+      try {
+        const answer = await client.request(HEARTBEAT_SUBJECT, body, { timeout: lease / 3 });
+        if (answer.string() === "false") return "the master does not want it anymore";
+        answered = performance.now();
+      } catch {
+        // By now the master has given the job to another worker, or is gone.
+        if (performance.now() - answered >= lease) return "the master does not answer";
+      }
+    }
+  }
+
+  /** Returns the outcome of the job. Throws what the network fails at. */
+  async function runJob(run) {
+    const { job } = run;
+    // A master older than the list of engines does not look at it.
+    if (job.engine !== "wasm") return rejected("this node only runs wasm jobs", false);
+    const inline = job.inline_input ?? null;
+    if (job.inputs.length + (inline === null ? 0 : 1) !== 1) return rejected("a wasm job takes one input", false);
+
+    const [code, input] = await Promise.all([
+      moduleOf(job.module),
+      inline === null ? get(jobs, job.inputs[0]) : fromText(inline),
+    ]);
+    const output = await execute(run, code, input);
+    if (!(output instanceof Uint8Array)) return output;
+    if (output.length <= INLINE_LIMIT) return { status: "SUCCESS", output: "", data: toText(output) };
+    // Each attempt has its own name, so a slow worker cannot replace an output.
+    const name = `${job.job_id}/output-${job.attempt}`;
+    await outputs.putBlob({ name }, output);
+    return { status: "SUCCESS", output: name };
+  }
+
+  /** All jobs of a batch have the same code, so it is only downloaded for the first. */
+  function moduleOf(name) {
+    if (!modules.has(name)) {
+      // Old batches are not coming back.
+      if (modules.size >= MAX_MODULES) modules.clear();
+      const code = get(jobs, name);
+      code.catch(() => modules.delete(name));
+      modules.set(name, code);
+    }
+    return modules.get(name);
+  }
+
+  /** Compiles the module of a batch for its first job only. */
+  function compile(name, code, pages, share) {
+    const key = `${name} ${pages} ${share}`;
+    if (!compiled.has(key)) {
+      if (compiled.size >= MAX_MODULES) compiled.clear();
+      compiled.set(key, (async () => WebAssembly.compile(limit(code, pages, share)))());
+    }
+    return compiled.get(key);
+  }
+
+  /** Returns the output of the module, or how the job failed. */
+  async function execute(run, code, input) {
+    const { job } = run;
+    const ram = job.resources.ram_mb;
+    const pages = Math.min(ram * 16, 65536);
+    const over = () => failed("RESOURCE_LIMIT_EXCEEDED", `needed more than the ${ram} MB of RAM that it declared`);
+    // A browser may refuse a shared memory. Then the module runs without one.
+    for (let share = shared; ; share = false) {
+      let message;
+      try {
+        const module = await compile(job.module, code, pages, share);
+        message = run.done ? { invalid: "stopped" } : await inThread(run, module, input, share);
+      } catch (error) {
+        if (error instanceof OverLimit) return over();
+        message = { invalid: String(error) };
+      }
+      if (message.invalid) {
+        if (share) continue;
+        return failed("EXCEPTION", `invalid module: ${message.invalid}`);
+      }
+      if (shared && !share) {
+        shared = false;
+        log("this browser does not share the memory of a job, so its size is only known when the job ends");
+      }
+      if (message.timeout) return failed("TIMEOUT", `ran for more than ${job.timeout_ms / 1000}s`);
+      if (message.output) return message.output;
+      // shortcut: a browser does not say that it refused a growth, so only a job
+      // that stopped with its memory full counts as over the limit. One that
+      // asked for a lot at once counts as an exception. Count the refusals if
+      // that matters, by rewriting the `memory.grow` of the module.
+      if (message.size >= pages * PAGE) return over();
+      return failed("EXCEPTION", `${message.error}\nmemory in use: ${megabytes(message.size)} of ${ram} MB`);
+    }
+  }
+
+  /** Runs the module in a new thread. Returns the last message of that thread. */
+  function inThread(run, module, input, share) {
+    const thread = new Worker(new URL("./job.js", import.meta.url));
+    let timer;
+    const last = new Promise((resolve) => {
+      timer = setTimeout(() => resolve({ timeout: true }), run.job.timeout_ms);
+      thread.onmessage = ({ data }) => {
+        if (!("started" in data)) return resolve(data);
+        run.size = data.started;
+        run.memory = data.memory;
+      };
+      // The thread could not start, or could not send the shared memory.
+      thread.onerror = (event) => resolve({ invalid: event.message || "the thread of the job failed" });
+      thread.onmessageerror = () => resolve({ invalid: "the thread of the job sent what the page cannot read" });
+    });
+    run.thread = thread;
+    // The input moves to the thread, unless the module may run again without sharing.
+    thread.postMessage({ module, input, shared: share }, share ? [] : [input.buffer]);
+    return last.finally(() => {
+      clearTimeout(timer);
+      thread.terminate();
+      run.memory = null;
+      run.thread = null;
+      run.size = 0;
+    });
+  }
+
+  serve();
+  return {
+    /** Resolves when the connection is closed for good, with the error if there is one. */
+    closed: client.closed(),
+    /** What the running jobs use right now. */
+    usage() {
+      const usage = { jobs: running.size, threads: 0, bytes: 0, live: shared, ...counts };
+      for (const run of running) {
+        usage.threads += run.job.resources.threads;
+        usage.bytes += run.memory ? run.memory.buffer.byteLength : run.size;
+      }
+      return usage;
+    },
+    /** Stops the jobs. Their leases end, and they run again somewhere. */
+    async stop() {
+      stopped = true;
+      wake();
+      for (const run of running) {
+        run.done = true;
+        run.thread?.terminate();
+      }
+      await client.close();
+    },
+  };
+}

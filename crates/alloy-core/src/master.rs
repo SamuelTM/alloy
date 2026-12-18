@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::log::log;
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, ensure};
 use async_nats::{Client, Subscriber};
 use futures_util::StreamExt;
 use futures_util::stream::FuturesOrdered;
@@ -16,8 +16,9 @@ use uuid::Uuid;
 use crate::access;
 use crate::environment::hash;
 use crate::protocol::{
-    EnvironmentRef, HEARTBEAT_SUBJECT, Heartbeat, INLINE_LIMIT, JobRequest, JobResponse, PROTOCOL,
-    RESULT_SUBJECT, Stores, WORK_SUBJECT, WorkRequest, find, from_text, get, put, to_text,
+    Engine, EnvironmentRef, HEARTBEAT_SUBJECT, Heartbeat, INLINE_LIMIT, JobRequest, JobResponse,
+    PROTOCOL, RESULT_SUBJECT, Stores, WORK_SUBJECT, WorkRequest, find, from_text, get, put,
+    to_text,
 };
 use crate::queue::{Finished, Job, JobOptions, Output, Queue, Stored};
 
@@ -62,13 +63,23 @@ impl Cluster {
         }))
     }
 
-    /// Runs `module` once per input.
+    /// Runs `module` once per input. It is a Python file, or a WebAssembly module.
     pub async fn map(
         self: &Arc<Self>,
         module: &[u8],
         inputs: &[Vec<u8>],
         options: &JobOptions,
     ) -> Result<Batch> {
+        let engine = Engine::of(module);
+        if engine == Engine::Wasm {
+            let needs = &options.resources;
+            ensure!(
+                options.environment.is_none(),
+                "a wasm module cannot use Python packages"
+            );
+            ensure!(needs.vram_mb == 0, "a wasm module cannot use the GPU");
+            ensure!(needs.threads == 1, "a wasm module runs on 1 thread");
+        }
         let batch_id = Uuid::new_v4();
         let module_name = format!("{batch_id}/module");
         put(&self.stores.jobs, &module_name, module).await?;
@@ -82,6 +93,7 @@ impl Cluster {
 
         let (sender, receiver) = mpsc::unbounded_channel();
         let batch = NewBatch {
+            engine,
             module,
             module_name,
             environment,
@@ -117,6 +129,7 @@ impl Cluster {
 
 /// What the jobs of a `map` call have in common.
 struct NewBatch<'a> {
+    engine: Engine,
     module: &'a [u8],
     module_name: String,
     environment: Option<EnvironmentRef>,
@@ -155,6 +168,7 @@ impl Cluster {
             protocol: PROTOCOL,
             job_id,
             attempt: 0,
+            engine: batch.engine,
             module: batch.module_name.clone(),
             environment: batch.environment.clone(),
             inputs,

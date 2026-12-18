@@ -13,7 +13,7 @@ use async_nats::jetstream::{
     self,
     object_store::{self, GetErrorKind, ObjectStore},
 };
-use base64::Engine;
+use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use serde::{Deserialize, Serialize};
 use tokio::fs::File;
@@ -49,6 +49,33 @@ pub const PROTOCOL: u32 = 2;
 /// Programs older than the version field do not send it.
 fn first_protocol() -> u32 {
     1
+}
+
+/// What runs the code of a job.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Engine {
+    /// A Python file, in its own process and without a sandbox.
+    #[default]
+    Native,
+    /// A WebAssembly module, in a sandbox inside the worker.
+    Wasm,
+}
+
+impl Engine {
+    /// The engine that runs `module`. WebAssembly modules start with fixed bytes.
+    pub fn of(module: &[u8]) -> Self {
+        if module.starts_with(b"\0asm") {
+            Self::Wasm
+        } else {
+            Self::Native
+        }
+    }
+}
+
+/// Workers older than the list of engines only run Python.
+fn first_engines() -> Vec<Engine> {
+    vec![Engine::Native]
 }
 
 /// What a job needs, or what a node gives.
@@ -101,6 +128,9 @@ pub struct WorkRequest {
     pub limits: Resources,
     /// Whether the node may install Python packages for a job.
     pub allow_install: bool,
+    /// What the node runs.
+    #[serde(default = "first_engines")]
+    pub engines: Vec<Engine>,
     /// What the worker can give right now.
     pub free: Resources,
 }
@@ -120,7 +150,11 @@ pub struct JobRequest {
     pub job_id: String,
     /// Counts how many times the job was handed out, starting at 1.
     pub attempt: u32,
-    /// Object holding the Python file that defines `run`.
+    /// Masters older than this field only send Python.
+    #[serde(default)]
+    pub engine: Engine,
+    /// Object holding the code: a Python file that defines `run`, or a WebAssembly
+    /// module that exports `memory`, `alloc` and `run`.
     pub module: String,
     /// Packages to install. Without them, the job uses the Python of the node.
     pub environment: Option<EnvironmentRef>,

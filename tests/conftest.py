@@ -16,6 +16,8 @@ SETUP = ROOT / "target/debug/alloy-setup"
 
 # The tests have their own cluster, so that real workers do not take their jobs.
 PORT = 14222
+# Added to the port of a server, it gives the port for workers in a browser.
+WEB_SOCKET = 100
 FOLDER = Path(tempfile.mkdtemp(prefix="alloy-tests-")).resolve()
 # Without it, NATS runs in Docker. Windows machines of GitHub have no Docker for it.
 NATS = os.environ.get("ALLOY_TEST_NATS")
@@ -32,12 +34,14 @@ def start_server(port: int) -> str | subprocess.Popen:
         config = (server / "nats.conf").read_text()
         config = config.replace("/etc/alloy", server.as_posix())
         config = config.replace('"/data"', f'"{Path(data).as_posix()}"')
+        config = config.replace("port: 4223", f"port: {port + WEB_SOCKET}")
         path = Path(data, "nats.conf")
         path.write_text(config)
         command = [NATS, "--config", path, "--addr", "127.0.0.1", "--port", str(port)]
         return subprocess.Popen(command, stderr=subprocess.DEVNULL)
     command = ["docker", "run", "--rm", "--detach"]
     command += ["--publish", f"127.0.0.1:{port}:4222"]
+    command += ["--publish", f"127.0.0.1:{port + WEB_SOCKET}:4223"]
     command += ["--volume", f"{server}:/etc/alloy:ro"]
     command += ["nats:2", "--config", "/etc/alloy/nats.conf"]
     return subprocess.check_output(command, text=True).strip()
@@ -96,7 +100,7 @@ max_mb = 1000
 max_vram_mb = {vram_mb}
 
 [engines.native]
-enabled = true
+enabled = {native}
 python = '{python}'
 allow_install = {allow_install}
 """
@@ -112,6 +116,7 @@ def start_worker(tmp_path):
         ram_mb=1000,
         vram_mb=0,
         python=sys.executable,
+        native=True,
         allow_install=False,
         output=None,
     ) -> subprocess.Popen:
@@ -125,6 +130,7 @@ def start_worker(tmp_path):
                 ram_mb=ram_mb,
                 vram_mb=vram_mb,
                 python=python,
+                native=str(native).lower(),
                 allow_install=str(allow_install).lower(),
             )
         )
@@ -140,6 +146,16 @@ def start_worker(tmp_path):
 @pytest.fixture
 def cluster():
     return alloy.connect(MASTER_ACCESS)
+
+
+@pytest.fixture(scope="session")
+def primes():
+    """Builds the example job that is written in Rust."""
+    folder = ROOT / "examples/primes"
+    target = "wasm32-unknown-unknown"
+    command = ["cargo", "build", "--quiet", "--release", "--target", target]
+    subprocess.run(command, cwd=folder, check=True)
+    return folder / "target" / target / "release/primes.wasm"
 
 
 @pytest.fixture

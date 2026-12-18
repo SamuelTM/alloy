@@ -20,6 +20,10 @@ max_mb = 2048     # Sum of the memory of all running jobs
 [limits.storage]
 max_mb = 10000    # Sum of the disk space of all running jobs and environments
 
+[engines.wasm]
+enabled = true            # Runs WebAssembly jobs, like those written in Rust. They run
+                          # in a sandbox: they cannot reach your files or the network
+
 [engines.native]
 enabled = false           # Set to true to run Python jobs. NO SANDBOX: they can read
                           # and change your files. Only for machines you own

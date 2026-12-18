@@ -1,8 +1,8 @@
 # alloy
 
 alloy turns the computers you already have into a small cluster. You write a
-Python function, and alloy runs it many times at once, spread across your
-Windows, Linux and macOS machines.
+Python function, or a job in Rust, and alloy runs it many times at once, spread
+across your Windows, Linux and macOS machines.
 
 It suits work that splits into independent pieces: simulations, rendering,
 parameter searches, batch processing.
@@ -12,8 +12,8 @@ parameter searches, batch processing.
 - **Packages install themselves.** Machines that allow it set up what a job needs.
 
 > [!WARNING]
-> alloy is young, and jobs are not sandboxed. A job can read and change files on
-> the machine that runs it, so only use computers you own.
+> alloy is young, and Python jobs are not sandboxed. Such a job can read and change
+> files on the machine that runs it, so only use computers you own.
 
 ## What it looks like
 
@@ -55,8 +55,8 @@ You need Docker, Rust, Python 3.10 or newer, and [uv](https://docs.astral.sh/uv)
    uv venv && uv pip install ./crates/alloy-python
    ```
 
-2. Open `cluster/worker/node-config.toml`. Set `enabled` and `allow_install` to
-   `true`, and adjust the limits if you like.
+2. Open `cluster/worker/node-config.toml`. In `[engines.native]`, set `enabled`
+   and `allow_install` to `true`. Adjust the limits if you like.
 
 3. Start the worker and leave it running:
 
@@ -108,6 +108,48 @@ uv pip install alloy-0.3.0-cp310-abi3-win_amd64.whl
 Connections are encrypted. The key in `cluster/worker` can only run jobs, while
 the one in `cluster/master` can send code to every machine. Keep that one to
 yourself.
+
+## Add a phone, or any browser
+
+A browser can be a worker too, for jobs that are WebAssembly modules. Nothing is
+installed: the device opens a page.
+
+1. On the main computer, serve that page, next to the server:
+
+   ```bash
+   ./target/release/alloy-web
+   ```
+
+   It uses the certificate in `cluster/server`, and port 8443. The server takes
+   browsers on port 4223, which `docker compose` opens along with the other one.
+
+2. On the device, install the file `cluster/worker/ca.pem` as a certificate
+   authority that it trusts. Android and iOS have this in their settings, and iOS
+   also asks you to turn on full trust for it. Without it, the browser refuses the
+   page and the server.
+
+3. Open `https://192.168.0.10:8443`, with the address of the main computer. Paste
+   the `key` from `cluster/worker/cluster.toml`, say what the device has and what
+   it gives, and press Start.
+
+The device works while the page is open and on the screen, and the page keeps the
+screen on. As on other machines, each job has one thread, and stops when it needs
+more than its `ram_mb`. The page shows the memory that the running jobs use.
+
+A cluster from an older alloy needs these lines in `cluster/server/nats.conf`, with
+the two paths that the `tls` block of that file has, and a restart of the server:
+
+```
+websocket {
+  port: 4223
+  tls {
+    cert_file: "/etc/alloy/server.pem"
+    key_file: "/etc/alloy/server-key.pem"
+  }
+}
+```
+
+This was tried in Chrome on a computer, and on one phone.
 
 ## Keep it running
 
@@ -176,6 +218,22 @@ Intel cards on Linux are supported but were never tried on a real machine.
 **Use packages.** Pass `env="pyproject.toml"` from a uv project that has a
 `uv.lock`. Each machine installs those exact versions once, away from its own Python.
 
+**Write jobs in Rust.** A job can also be a WebAssembly module: pass the `.wasm`
+file where the Python file would go. It runs in a sandbox, without files, network
+or clock, so a machine can take it without Python and without trusting it. Such a
+job has one thread, and stops the moment it needs more than `ram_mb`. If it
+panics, you see where, but not the message.
+
+[examples/primes](examples/primes) is a complete job. Build and run it with:
+
+```bash
+rustup target add wasm32-unknown-unknown
+cargo build --release --target wasm32-unknown-unknown --manifest-path examples/primes/Cargo.toml
+.venv/bin/python examples/primes/demo.py
+```
+
+A machine refuses these jobs with `enabled = false` in `[engines.wasm]`.
+
 **Survive a crash.** With `resume=True`, finished results are kept for a week. Run
 the same script again and it continues from where it stopped.
 
@@ -186,7 +244,12 @@ your script stops, its jobs stop too.
 
 ## Working on alloy
 
-`./check.sh` runs every check and needs Docker and uv.
+`./check.sh` runs every check. It needs Docker, uv, and the Rust target
+`wasm32-unknown-unknown`. The checks of the worker in a browser also need Chrome,
+and are skipped without it.
+
+The page of that worker is in `web`. Its NATS client, `web/nats.js`, is built from
+the versions in `web/package.json`, with `npm install && npm run build` there.
 
 To publish a version, update the version numbers, commit, and push a tag such as
 `v0.2.0`. GitHub builds the programs and adds them to the release.

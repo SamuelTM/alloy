@@ -1,0 +1,126 @@
+"""Needs what test_wasm.py needs, the page server built, and Chrome.
+
+Without Chrome or the package playwright, these tests are skipped.
+"""
+
+import re
+import subprocess
+
+import pytest
+
+from conftest import FOLDER, PORT, ROOT, WEB_SOCKET, WORKER_ACCESS
+
+playwright = pytest.importorskip("playwright.sync_api")
+
+WEB = ROOT / "target/debug/alloy-web"
+PAGE_PORT = PORT + 2 * WEB_SOCKET
+
+
+@pytest.fixture(scope="module")
+def browser():
+    with playwright.sync_playwright() as context:
+        try:
+            # Chrome does not know the certificate authority of the tests.
+            arguments = ["--ignore-certificate-errors"]
+            browser = context.chromium.launch(channel="chrome", args=arguments)
+        except playwright.Error:
+            pytest.skip("needs Chrome")
+        yield browser
+        browser.close()
+
+
+@pytest.fixture(scope="module")
+def page_server():
+    address = f"127.0.0.1:{PAGE_PORT}"
+    command = [WEB, FOLDER / "cluster/server", address]
+    server = subprocess.Popen(command, stderr=subprocess.PIPE, text=True)
+    # It says where the page is once it listens.
+    server.stderr.readline()
+    yield f"https://localhost:{PAGE_PORT}/"
+    server.kill()
+    server.wait()
+
+
+@pytest.fixture
+def page(browser, page_server):
+    """The page of the worker. It is closed at the end of the test."""
+    page = browser.new_page()
+    page.goto(page_server)
+    yield page
+    page.close()
+
+
+@pytest.fixture
+def start_browser_worker(page):
+    def start(threads=1, ram_mb=1000):
+        key = re.search('key = "(.*)"', (WORKER_ACCESS / "cluster.toml").read_text())
+        page.fill("#server", f"wss://localhost:{PORT + WEB_SOCKET}")
+        page.fill("#key", key.group(1))
+        page.fill("#device-ram", "8000")
+        page.fill("#ram", str(ram_mb))
+        page.fill("#device-threads", "8")
+        page.fill("#threads", str(threads))
+        page.click("#start")
+        state = page.locator("#state")
+        playwright.expect(state).to_have_text("browser takes jobs from the cluster")
+        return page
+
+    return start
+
+
+def test_browser_runs_rust_jobs(start_browser_worker, cluster, primes):
+    page = start_browser_worker(threads=2)
+    counts = cluster.map(primes, [b"0 500", b"500 1000"], ram_mb=16)
+    assert [int(count) for count in counts] == [95, 73]
+    playwright.expect(page.locator("#finished")).to_have_text("2 done, 0 failed")
+    # Chrome shares the memory of a job, which the page then measures at any time.
+    assert "share" not in page.locator("#log").inner_text()
+
+
+def test_browser_says_how_a_job_failed(start_browser_worker, cluster, primes):
+    start_browser_worker()
+    batch = cluster.map(primes, [b"no numbers", b"0 10"], ram_mb=16)
+    with pytest.raises(RuntimeError, match="(?s)Exception.*unreachable.*memory in use"):
+        next(batch)
+    assert next(batch) == b"4"
+    # A module in Rust starts with 1 MB of memory or more.
+    with pytest.raises(RuntimeError, match="ResourceLimitExceeded"):
+        next(cluster.map(primes, [b"0 10"], ram_mb=0))
+
+
+def test_browser_stops_a_job_at_its_timeout(start_browser_worker, cluster, primes):
+    start_browser_worker()
+    endless = cluster.map(primes, [b"0 4000000000"], ram_mb=16, timeout_s=1)
+    with pytest.raises(RuntimeError, match="Timeout"):
+        next(endless)
+    assert next(cluster.map(primes, [b"0 10"], ram_mb=16)) == b"4"
+
+
+def test_browser_only_takes_what_its_owner_gives(start_browser_worker, cluster, primes, wait_for_error):
+    start_browser_worker(ram_mb=8)
+    # The batch only lives while something holds it.
+    batch = cluster.map(primes, [b"0 10"], ram_mb=16)
+    assert "16 MB of RAM" in wait_for_error("NO_ELIGIBLE_WORKER")
+
+
+def test_memory_of_a_module_stops_at_the_limit(page):
+    # The module has one page of memory, which it exports.
+    result = page.evaluate(
+        """async () => {
+            const { limit } = await import("./wasm.js");
+            const module = Uint8Array.from([
+                0, 97, 115, 109, 1, 0, 0, 0, 5, 3, 1, 0, 1,
+                7, 10, 1, 6, 109, 101, 109, 111, 114, 121, 2, 0,
+            ]);
+            const limited = new WebAssembly.Module(limit(module, 2, true));
+            const { memory } = new WebAssembly.Instance(limited).exports;
+            memory.grow(1);
+            try {
+                memory.grow(1);
+                return "grew past the limit";
+            } catch {
+                return `${memory.buffer.constructor.name} ${memory.buffer.byteLength}`;
+            }
+        }"""
+    )
+    assert result == "SharedArrayBuffer 131072"

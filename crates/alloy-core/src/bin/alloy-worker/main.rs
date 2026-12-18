@@ -1,12 +1,14 @@
 //! Asks the master for jobs that fit what this machine gives, and runs them.
 //!
-//! There is no sandbox: jobs run with the permissions of this process.
+//! Python jobs have no sandbox: they run with the permissions of this process.
+//! WebAssembly jobs run in a sandbox, inside this process.
 
 mod config;
 mod environments;
 mod gpu;
 mod monitor;
 mod process;
+mod wasm;
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -17,11 +19,11 @@ use std::time::{Duration, Instant};
 use alloy_core::access;
 use alloy_core::log::log;
 use alloy_core::protocol::{
-    HEARTBEAT_SUBJECT, Heartbeat, INLINE_LIMIT, JobRequest, JobResponse, Outcome, PROTOCOL,
+    Engine, HEARTBEAT_SUBJECT, Heartbeat, INLINE_LIMIT, JobRequest, JobResponse, Outcome, PROTOCOL,
     RESULT_SUBJECT, Resources, Stores, WORK_SUBJECT, WorkRequest, from_text, get, get_to_file,
     put_file, to_text,
 };
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow};
 use async_nats::Client;
 use async_nats::connection::State;
 use tokio::task::JoinSet;
@@ -30,6 +32,7 @@ use uuid::Uuid;
 use config::Config;
 use environments::Environments;
 use monitor::Monitor;
+use wasm::Wasm;
 
 const IDLE_WAIT: Duration = Duration::from_millis(500);
 /// How many tenths of `IDLE_WAIT` the first connection may take before the worker
@@ -45,8 +48,9 @@ struct Worker {
     client: Client,
     stores: Stores,
     monitor: Monitor,
-    /// Python files of the latest batches, by object name.
+    /// Code of the latest batches, by object name.
     modules: Mutex<HashMap<String, Arc<Vec<u8>>>>,
+    wasm: Arc<Wasm>,
     jobs_dir: PathBuf,
     environments: Environments,
 }
@@ -69,7 +73,7 @@ async fn main() -> Result<()> {
     std::fs::create_dir_all(&jobs_dir)?;
 
     let native = &config.engines.native;
-    if native.allow_install {
+    if native.enabled && native.allow_install {
         let uv = tokio::process::Command::new("uv").arg("--version").output();
         uv.await
             .context("allow_install needs uv, which could not be started")?;
@@ -122,6 +126,7 @@ async fn main() -> Result<()> {
         stores,
         monitor,
         modules: Mutex::default(),
+        wasm: Wasm::start()?,
         jobs_dir,
         environments,
     };
@@ -160,12 +165,14 @@ impl Worker {
         if let Ok(available) = monitor::available_mb() {
             free = monitor::cap(free, available, cfg!(target_os = "macos"));
         }
+        let native = &self.config.engines.native;
         let request = WorkRequest {
             protocol: PROTOCOL,
             worker: self.config.node.name.clone(),
             session: self.session.clone(),
             limits: self.config.resources(),
-            allow_install: self.config.engines.native.allow_install,
+            allow_install: native.enabled && native.allow_install,
+            engines: self.config.engines(),
             free,
         };
         let body = serde_json::to_vec(&request).expect("requests are valid JSON");
@@ -267,9 +274,13 @@ impl Worker {
 
     /// Runs the job in a temporary folder and stores its output.
     async fn run_job(&self, job: &JobRequest) -> Result<Outcome> {
+        // A master older than the list of engines does not look at it.
+        if !self.config.engines().contains(&job.engine) {
+            let error = anyhow!("this node does not run {:?} jobs", job.engine);
+            return Ok(rejected(error, false));
+        }
         let folder = tempfile::tempdir_in(&self.jobs_dir)?;
         let module = self.module(&job.module).await?;
-        tokio::fs::write(folder.path().join("job_module.py"), &*module).await?;
 
         // Big inputs and outputs go between the network and the disk in pieces. In
         // the memory of the worker, they would be outside of what the owner gave.
@@ -285,31 +296,42 @@ impl Worker {
             get_to_file(&self.stores.jobs, name, &next_path()).await?;
         }
 
-        let mut environment = None;
-        if let Some(env) = &job.environment {
-            let bundle = get(&self.stores.jobs, &env.object);
-            let prepared = self
-                .environments
-                .prepare(&env.hash, job.resources.disk_mb, bundle);
-            environment = match prepared.await.context("ENV_SETUP_FAILED") {
-                Ok(environment) => Some(environment),
-                Err(error) => return Ok(rejected(error, false)),
+        let output = folder.path().join("output");
+        let priority = self.config.limits.cpu.priority;
+        let result = if job.engine == Engine::Wasm {
+            let [input] = &inputs[..] else {
+                return Ok(rejected(anyhow!("a wasm job takes one input"), false));
             };
-        }
-        let python = match &environment {
-            Some(environment) => &environment.python,
-            None => &self.config.engines.native.python,
+            let run = wasm::Run {
+                name: job.module.clone(),
+                module,
+                input: input.clone(),
+                output: output.clone(),
+                ram_mb: job.resources.ram_mb,
+                timeout: Duration::from_millis(job.timeout_ms),
+                priority,
+            };
+            self.wasm.run(run).await
+        } else {
+            tokio::fs::write(folder.path().join("job_module.py"), &*module).await?;
+            let mut environment = None;
+            if let Some(env) = &job.environment {
+                let bundle = get(&self.stores.jobs, &env.object);
+                let prepared = self
+                    .environments
+                    .prepare(&env.hash, job.resources.disk_mb, bundle);
+                environment = match prepared.await.context("ENV_SETUP_FAILED") {
+                    Ok(environment) => Some(environment),
+                    Err(error) => return Ok(rejected(error, false)),
+                };
+            }
+            let python = match &environment {
+                Some(environment) => &environment.python,
+                None => &self.config.engines.native.python,
+            };
+            let monitor = &self.monitor;
+            process::run(python, folder.path(), &inputs, job, priority, monitor).await
         };
-
-        let result = process::run(
-            python,
-            folder.path(),
-            &inputs,
-            job,
-            self.config.limits.cpu.priority,
-            &self.monitor,
-        )
-        .await;
         let result = match result {
             Ok(result) => result,
             Err(error) => return Ok(rejected(error, false)),
@@ -323,7 +345,6 @@ impl Worker {
 
         // Each attempt has its own name, so a slow worker cannot replace an output.
         let name = format!("{}/output-{}", job.job_id, job.attempt);
-        let output = folder.path().join("output");
         let size = tokio::fs::metadata(&output).await?.len();
         // Masters before version 2 only read outputs from the store.
         if job.protocol >= 2 && size <= INLINE_LIMIT as u64 {
@@ -339,8 +360,8 @@ impl Worker {
         })
     }
 
-    /// The Python file of a job. All jobs of a batch have the same one, so it is
-    /// only downloaded for the first.
+    /// The code of a job. All jobs of a batch have the same one, so it is only
+    /// downloaded for the first.
     async fn module(&self, name: &str) -> Result<Arc<Vec<u8>>> {
         if let Some(module) = self.modules.lock().unwrap().get(name) {
             return Ok(module.clone());

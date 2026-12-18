@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use alloy_core::protocol::Resources;
+use alloy_core::protocol::{Engine, Resources};
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 
@@ -73,6 +73,22 @@ pub struct Megabytes {
 #[serde(deny_unknown_fields)]
 pub struct Engines {
     pub native: Native,
+    /// Files older than this engine do not have it.
+    #[serde(default)]
+    pub wasm: Wasm,
+}
+
+/// WebAssembly jobs run in a sandbox, so they are safe to accept by default.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Wasm {
+    pub enabled: bool,
+}
+
+impl Default for Wasm {
+    fn default() -> Self {
+        Self { enabled: true }
+    }
 }
 
 #[derive(Deserialize)]
@@ -103,9 +119,9 @@ impl Config {
         let read = || -> Result<Self> { Ok(toml::from_str(&std::fs::read_to_string(path)?)?) };
         let mut config = read().with_context(|| format!("could not load {}", path.display()))?;
         ensure!(
-            config.engines.native.enabled,
-            "this worker can only run native jobs, which have no sandbox. \
-             If you trust whoever sends jobs, set enabled = true in [engines.native]"
+            !config.engines().is_empty(),
+            "no engine is enabled. Set enabled = true in [engines.wasm], or in \
+             [engines.native] if you trust whoever sends jobs"
         );
         ensure!(
             config.limits.cpu.max_threads > 0,
@@ -117,6 +133,16 @@ impl Config {
         config.node.data_dir = folder.join(&config.node.data_dir);
         config.folder = folder.into();
         Ok(config)
+    }
+
+    /// What this node runs.
+    pub fn engines(&self) -> Vec<Engine> {
+        let engines = [
+            (self.engines.native.enabled, Engine::Native),
+            (self.engines.wasm.enabled, Engine::Wasm),
+        ];
+        let enabled = engines.iter().filter(|(enabled, _)| *enabled);
+        enabled.map(|(_, engine)| *engine).collect()
     }
 
     pub fn resources(&self) -> Resources {
@@ -139,12 +165,18 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let path = folder.path().join("node-config.toml");
 
+        // Python has no sandbox, so the owner has to turn it on.
         std::fs::write(&path, example).unwrap();
-        let error = Config::load(&path).err().unwrap();
-        assert!(error.to_string().contains("no sandbox"));
+        let config = Config::load(&path).unwrap();
+        assert_eq!(config.engines(), [Engine::Wasm]);
+        assert_eq!(config.node.data_dir, folder.path().join("alloy-data"));
 
         std::fs::write(&path, example.replace("enabled = false", "enabled = true")).unwrap();
         let config = Config::load(&path).unwrap();
-        assert_eq!(config.node.data_dir, folder.path().join("alloy-data"));
+        assert_eq!(config.engines(), [Engine::Native, Engine::Wasm]);
+
+        std::fs::write(&path, example.replace("enabled = true", "enabled = false")).unwrap();
+        let error = Config::load(&path).err().unwrap();
+        assert!(error.to_string().contains("no engine is enabled"));
     }
 }

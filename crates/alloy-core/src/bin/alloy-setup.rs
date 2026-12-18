@@ -21,6 +21,9 @@ const NODE_CONFIG: &str = include_str!("../../../../node-config.example.toml");
 /// can change without new keys for every machine.
 const CA_KEY_FILE: &str = "ca-key.pem";
 
+/// Where browsers reach NATS, which they can only do through a WebSocket.
+const WEB_SOCKET_PORT: u16 = 4223;
+
 fn main() -> Result<()> {
     let hosts: Vec<String> = std::env::args().skip(1).collect();
     let Some(host) = hosts.first().filter(|host| !host.starts_with('-')) else {
@@ -163,6 +166,15 @@ jetstream {{ store_dir: "/data" }}
 tls {{
   cert_file: "/etc/alloy/server.pem"
   key_file: "/etc/alloy/server-key.pem"
+}}
+
+# Workers in a browser connect here.
+websocket {{
+  port: {WEB_SOCKET_PORT}
+  tls {{
+    cert_file: "/etc/alloy/server.pem"
+    key_file: "/etc/alloy/server-key.pem"
+  }}
 }}
 
 authorization {{

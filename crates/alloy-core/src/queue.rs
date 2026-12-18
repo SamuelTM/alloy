@@ -7,7 +7,7 @@ use tokio::sync::mpsc;
 
 use crate::environment::Environment;
 use crate::protocol::{
-    FailReason, Heartbeat, JobRequest, JobResponse, Outcome, Resources, WorkRequest,
+    Engine, FailReason, Heartbeat, JobRequest, JobResponse, Outcome, Resources, WorkRequest,
 };
 
 /// How many times a job may fail or lose its worker before giving up.
@@ -74,6 +74,7 @@ impl Job {
 /// jobs does not cause 1,000 refusals.
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct Kind {
+    engine: Engine,
     module: String,
     environment: Option<String>,
     resources: Resources,
@@ -82,14 +83,17 @@ struct Kind {
 impl Kind {
     fn of(request: &JobRequest) -> Self {
         Self {
+            engine: request.engine,
             module: request.module.clone(),
             environment: request.environment.as_ref().map(|env| env.hash.clone()),
             resources: request.resources,
         }
     }
 
-    fn can_run_on(&self, resources: &Resources, allow_install: bool) -> bool {
-        self.resources.fits(resources) && (allow_install || self.environment.is_none())
+    fn can_run_on(&self, resources: &Resources, allow_install: bool, engines: &[Engine]) -> bool {
+        self.resources.fits(resources)
+            && (allow_install || self.environment.is_none())
+            && engines.contains(&self.engine)
     }
 }
 
@@ -101,6 +105,7 @@ struct Refusal {
 struct SeenWorker {
     limits: Resources,
     allow_install: bool,
+    engines: Vec<Engine>,
     at: Instant,
 }
 
@@ -157,6 +162,7 @@ impl Queue {
         let seen = SeenWorker {
             limits: work.limits,
             allow_install: work.allow_install,
+            engines: work.engines.clone(),
             at: now,
         };
         self.workers.insert(work.session.clone(), seen);
@@ -180,7 +186,7 @@ impl Queue {
                 .iter()
                 .enumerate()
                 .find_map(|(group, (kind, ids))| {
-                    if !kind.can_run_on(&work.free, work.allow_install)
+                    if !kind.can_run_on(&work.free, work.allow_install, &work.engines)
                         || self.refused(&work.session, kind, now)
                     {
                         return None;
@@ -208,7 +214,7 @@ impl Queue {
             && self.workers.iter().any(|(other, worker)| {
                 !failed_on(other)
                     && worker.at + WORKER_TIMEOUT > now
-                    && kind.can_run_on(&worker.limits, worker.allow_install)
+                    && kind.can_run_on(&worker.limits, worker.allow_install, &worker.engines)
                     && !self.refused(other, kind, now)
             })
     }
@@ -227,7 +233,7 @@ impl Queue {
 
         let stuck = self.pending.iter().filter(|(kind, _)| {
             !self.workers.iter().any(|(session, worker)| {
-                kind.can_run_on(&worker.limits, worker.allow_install)
+                kind.can_run_on(&worker.limits, worker.allow_install, &worker.engines)
                     && !self.refused(session, kind, now)
             })
         });
@@ -251,6 +257,9 @@ impl Queue {
         );
         if kind.environment.is_some() {
             text += " and allow_install";
+        }
+        if kind.engine == Engine::Wasm {
+            text += " and the wasm engine";
         }
         let refusal = self.refusals.iter().find(|((_, other), _)| other == *kind);
         if let Some((_, refusal)) = refusal {
@@ -382,6 +391,7 @@ mod tests {
             protocol: PROTOCOL,
             job_id: "a".into(),
             attempt: 0,
+            engine: Engine::Native,
             module: String::new(),
             environment: None,
             inputs: vec![],
@@ -403,6 +413,7 @@ mod tests {
             session: session.into(),
             limits: free,
             allow_install: false,
+            engines: vec![Engine::Native],
             free,
         }
     }
@@ -549,12 +560,20 @@ mod tests {
         let request = r#"{"worker": "", "session": "", "allow_install": false,
             "limits": {"threads": 1, "ram_mb": 1, "disk_mb": 1},
             "free": {"threads": 1, "ram_mb": 1, "disk_mb": 1}}"#;
-        assert_eq!(
-            serde_json::from_str::<WorkRequest>(request)
-                .unwrap()
-                .protocol,
-            1
-        );
+        let request = serde_json::from_str::<WorkRequest>(request).unwrap();
+        assert_eq!(request.protocol, 1);
+        assert_eq!(request.engines, [Engine::Native]);
+    }
+
+    #[test]
+    fn wasm_job_only_goes_to_nodes_with_that_engine() {
+        let (mut queue, _receiver) = queue_with(|request| request.engine = Engine::Wasm);
+        let now = Instant::now();
+        let mut node = worker("first", NEEDED);
+        assert!(queue.take(&node, now).is_none());
+        assert!(queue.stuck(now).unwrap().contains("wasm engine"));
+        node.engines = vec![Engine::Wasm];
+        assert_eq!(queue.take(&node, now).unwrap().engine, Engine::Wasm);
     }
 
     #[test]

@@ -37,7 +37,8 @@ struct Cluster(Arc<alloy_core::Cluster>);
 
 #[pymethods]
 impl Cluster {
-    /// Runs the Python file `module` once per input, on any worker.
+    /// Runs `module` once per input, on any worker. It is a Python file that
+    /// defines `run`, or a WebAssembly module, which gets no `env` or `vram_mb`.
     ///
     /// Returns an iterator over the outputs, in the same order as the inputs.
     /// `env` is the `pyproject.toml` of a uv project. Nodes install the packages of

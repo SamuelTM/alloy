@@ -50,7 +50,7 @@ jobs:
       - name: Name the files after the system
         run: |
           mkdir dist
-          for program in alloy-worker alloy-setup; do
+          for program in alloy-worker alloy-setup alloy-web; do
             cp "target/${{ matrix.target }}/release/$program${{ matrix.extension }}" \
               "dist/$program-${{ matrix.system }}${{ matrix.extension }}"
           done

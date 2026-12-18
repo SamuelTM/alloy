@@ -1,0 +1,13 @@
+{
+  "private": true,
+  "description": "Only builds nats.js, the NATS client that the page loads. Run `npm ci && npm run build` after changing a version here.",
+  "scripts": {
+    "build": "esbuild nats-entry.js --bundle --format=esm --minify --legal-comments=none --banner:js=\"// nats.js 3.5.0 with tweetnacl and js-sha256. See LICENSE-nats.txt. Built by: npm run build\" --outfile=nats.js"
+  },
+  "devDependencies": {
+    "@nats-io/jetstream": "3.5.0",
+    "@nats-io/nats-core": "3.5.0",
+    "@nats-io/obj": "3.5.0",
+    "esbuild": "0.28.2"
+  }
+}
