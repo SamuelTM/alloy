@@ -96,7 +96,14 @@ fix the `url` in the `cluster.toml` of each machine.
 4. Edit `node-config.toml`, then start the worker with that file, as above.
 
 To update a machine later, stop the worker, replace the program and start it
-again. Your settings and keys stay.
+again. Your settings and keys stay. Use the same version on every machine.
+
+**To send jobs from another computer**, copy the folder `cluster/master` there, and
+install the file `alloy-...whl` for its system from the same release:
+
+```bash
+uv pip install alloy-0.2.0-cp310-abi3-win_amd64.whl
+```
 
 Connections are encrypted. The key in `cluster/worker` can only run jobs, while
 the one in `cluster/master` can send code to every machine. Keep that one to

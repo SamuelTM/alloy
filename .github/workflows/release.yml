@@ -1,4 +1,4 @@
-# Builds the programs for each system. A tag like v0.1.0 also publishes them.
+# Builds the programs and the Python package for each system. A tag like v0.1.0 also publishes them.
 # Each system publishes its own files, because GitHub can run out of machines of
 # one of them. In that case, run the failed job again later.
 name: Release
@@ -54,6 +54,14 @@ jobs:
             cp "target/${{ matrix.target }}/release/$program${{ matrix.extension }}" \
               "dist/$program-${{ matrix.system }}${{ matrix.extension }}"
           done
+      # One file for each system, which works with every Python from 3.10 on. On
+      # Linux it is built for glibc, since that is what Python usually runs on.
+      - name: Build the Python package
+        uses: PyO3/maturin-action@v1
+        with:
+          command: build
+          args: --release --out dist --manifest-path crates/alloy-python/Cargo.toml
+          manylinux: auto
       - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.system }}
