@@ -234,6 +234,15 @@ cargo build --release --target wasm32-unknown-unknown --manifest-path examples/p
 
 A machine refuses these jobs with `enabled = false` in `[engines.wasm]`.
 
+**See which machine ran a job.** Keep what `map` returns, and after each result
+its `worker` has the name of the machine:
+
+```python
+batch = cluster.map("primes.py", inputs)
+for result in batch:
+    print(batch.worker, result)
+```
+
 **Survive a crash.** With `resume=True`, finished results are kept for a week. Run
 the same script again and it continues from where it stopped.
 

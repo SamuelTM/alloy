@@ -20,7 +20,7 @@ use crate::protocol::{
     PROTOCOL, RESULT_SUBJECT, Stores, WORK_SUBJECT, WorkRequest, find, from_text, get, put,
     to_text,
 };
-use crate::queue::{Finished, Job, JobOptions, Output, Queue, Stored};
+use crate::queue::{Delivery, Finished, Job, JobOptions, Output, Queue, Stored};
 
 const LEASE_CHECK: Duration = Duration::from_secs(1);
 const PENDING_CHECK: Duration = Duration::from_millis(50);
@@ -123,6 +123,7 @@ impl Cluster {
             receiver,
             ready: BTreeMap::new(),
             next: 0,
+            worker: None,
         })
     }
 }
@@ -134,7 +135,7 @@ struct NewBatch<'a> {
     module_name: String,
     environment: Option<EnvironmentRef>,
     options: &'a JobOptions,
-    sender: mpsc::UnboundedSender<(usize, Output)>,
+    sender: mpsc::UnboundedSender<Delivery>,
 }
 
 impl Cluster {
@@ -152,7 +153,7 @@ impl Cluster {
         if let Some(name) = &save_as
             && let Ok(Some(output)) = find(&self.stores.jobs, name).await
         {
-            let _ = batch.sender.send((index, Ok(output)));
+            let _ = batch.sender.send((index, Ok(output), None));
             return Ok(None);
         }
         let job_id = Uuid::new_v4().to_string();
@@ -193,9 +194,10 @@ fn saved_name(module: &[u8], environment: &Option<EnvironmentRef>, input: &[u8])
 pub struct Batch {
     // Keeps the cluster serving jobs while there are outputs to wait for.
     _cluster: Arc<Cluster>,
-    receiver: mpsc::UnboundedReceiver<(usize, Output)>,
-    ready: BTreeMap<usize, Output>,
+    receiver: mpsc::UnboundedReceiver<Delivery>,
+    ready: BTreeMap<usize, (Output, Option<String>)>,
     next: usize,
+    worker: Option<String>,
 }
 
 impl Batch {
@@ -203,13 +205,20 @@ impl Batch {
     /// Safe to cancel: no output is lost if the future is dropped.
     pub async fn next(&mut self) -> Option<Output> {
         loop {
-            if let Some(output) = self.ready.remove(&self.next) {
+            if let Some((output, worker)) = self.ready.remove(&self.next) {
                 self.next += 1;
+                self.worker = worker;
                 return Some(output);
             }
-            let (index, output) = self.receiver.recv().await?;
-            self.ready.insert(index, output);
+            let (index, output, worker) = self.receiver.recv().await?;
+            self.ready.insert(index, (output, worker));
         }
+    }
+
+    /// Name of the node that ran the job of the output returned last. `None` if
+    /// that job failed, or if its output was saved by an earlier batch.
+    pub fn worker(&self) -> Option<&str> {
+        self.worker.as_deref()
     }
 }
 
@@ -356,7 +365,7 @@ async fn deliver(stores: Stores, (job, result): Finished) {
         ));
     }
     // The receiver is gone if the caller stopped reading the batch.
-    let _ = job.sender.send((job.index, output));
+    let _ = job.sender.send((job.index, output, job.worker));
     for name in job.request.inputs {
         let _ = stores.jobs.delete(name).await;
     }

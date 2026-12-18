@@ -113,6 +113,13 @@ impl Batch {
             None => Ok(None),
         }
     }
+
+    /// Name of the node that ran the job of the result returned last. `None` if
+    /// an earlier run saved that result, with `resume`.
+    #[getter]
+    fn worker(&self) -> Option<&str> {
+        self.0.worker()
+    }
 }
 
 /// Connects to a cluster, with the folder `master` that `alloy-setup` created.

@@ -31,12 +31,18 @@ pub struct JobOptions {
 
 pub type Output = anyhow::Result<Vec<u8>>;
 
+/// What a batch gets for each job: the index of the job, its output, and the name
+/// of the node that ran it. Failed jobs and saved outputs have no node.
+pub type Delivery = (usize, Output, Option<String>);
+
 pub struct Job {
     pub request: JobRequest,
     pub index: usize,
-    pub sender: mpsc::UnboundedSender<(usize, Output)>,
+    pub sender: mpsc::UnboundedSender<Delivery>,
     /// Object where the output is kept for later batches.
     pub save_as: Option<String>,
+    /// Name of the node that gave the output.
+    pub worker: Option<String>,
     failures: u32,
     /// Session of the worker that has the job, or had it last.
     holder: Option<String>,
@@ -50,7 +56,7 @@ impl Job {
     pub fn new(
         request: JobRequest,
         index: usize,
-        sender: mpsc::UnboundedSender<(usize, Output)>,
+        sender: mpsc::UnboundedSender<Delivery>,
         save_as: Option<String>,
     ) -> Self {
         Self {
@@ -58,6 +64,7 @@ impl Job {
             index,
             sender,
             save_as,
+            worker: None,
             failures: 0,
             holder: None,
             failed_on: Vec::new(),
@@ -296,7 +303,8 @@ impl Queue {
         match response.outcome {
             // Good from any attempt, even one that was considered lost.
             Outcome::Success { output, data } => {
-                let job = self.jobs.remove(&response.job_id)?;
+                let mut job = self.jobs.remove(&response.job_id)?;
+                job.worker = Some(response.worker);
                 let stored = data.map_or(Stored::Object(output), Stored::Inline);
                 Some((job, Ok(stored)))
             }
@@ -379,13 +387,13 @@ mod tests {
         disk_mb: 100,
     };
 
-    fn queue_with_job() -> (Queue, mpsc::UnboundedReceiver<(usize, Output)>) {
+    fn queue_with_job() -> (Queue, mpsc::UnboundedReceiver<Delivery>) {
         queue_with(|_| {})
     }
 
     fn queue_with(
         change: impl FnOnce(&mut JobRequest),
-    ) -> (Queue, mpsc::UnboundedReceiver<(usize, Output)>) {
+    ) -> (Queue, mpsc::UnboundedReceiver<Delivery>) {
         let (sender, receiver) = mpsc::unbounded_channel();
         let mut request = JobRequest {
             protocol: PROTOCOL,

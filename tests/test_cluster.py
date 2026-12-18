@@ -331,6 +331,14 @@ def test_two_workers_cannot_share_a_folder(start_worker):
     assert "another worker is using" in second.stderr
 
 
+def test_batch_says_which_node_ran_each_job(start_worker, cluster, module):
+    start_worker()
+    batch = cluster.map(module(ECHO), [b"a"])
+    assert batch.worker is None
+    assert next(batch) == b"a"
+    assert batch.worker == "worker-0"
+
+
 def test_refused_jobs_wait_for_a_node_that_can_run_them(
     start_worker, cluster, module, wait_for_error
 ):
