@@ -43,6 +43,30 @@ pub const RESULT_SUBJECT: &str = "alloy.results";
 /// A worker publishes a `Heartbeat` here while it works on a job.
 pub const HEARTBEAT_SUBJECT: &str = "alloy.heartbeat";
 
+/// A guest asks the master for an object of one of its jobs here, with a
+/// `FetchRequest`. The reply is a `FetchReply`. Guests cannot read the store.
+pub const FETCH_SUBJECT: &str = "alloy.fetch";
+/// How much of an object goes in one `FetchReply`.
+pub const FETCH_CHUNK: usize = 512 * 1024;
+
+/// The subject that a guest uses in place of `subject`. NATS lets nobody else
+/// publish there, so the master knows which guest sent a message.
+pub fn guest_subject(guest: &str, subject: &str) -> String {
+    let subject = subject.strip_prefix("alloy.").unwrap_or(subject);
+    format!("alloy.guest.{guest}.{subject}")
+}
+
+/// The guest that a subject belongs to, or `None` for the other workers.
+pub fn guest_of(subject: &str) -> Option<&str> {
+    subject.strip_prefix("alloy.guest.")?.split('.').next()
+}
+
+/// Where a guest gets its replies. With the common place, it could read the
+/// replies to everyone else.
+pub fn guest_inbox(guest: &str) -> String {
+    format!("_INBOX_{guest}")
+}
+
 /// Version of these messages. It changes when an older program would misread them.
 pub const PROTOCOL: u32 = 2;
 
@@ -169,6 +193,21 @@ pub struct JobRequest {
     pub timeout_ms: u64,
     /// The job goes to another worker after this long without a heartbeat.
     pub lease_ms: u64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct FetchRequest {
+    pub object: String,
+    /// How many bytes the guest has already.
+    pub offset: u64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct FetchReply {
+    /// Size of the whole object.
+    pub size: u64,
+    /// The next bytes, as text.
+    pub data: String,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

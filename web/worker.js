@@ -7,9 +7,6 @@ import { Objm, jetstream, nkeyAuthenticator, wsconnect } from "./nats.js";
 import { OverLimit, PAGE, limit } from "./wasm.js";
 
 const PROTOCOL = 2;
-const WORK_SUBJECT = "alloy.work";
-const RESULT_SUBJECT = "alloy.results";
-const HEARTBEAT_SUBJECT = "alloy.heartbeat";
 const JOBS_BUCKET = "alloy-jobs";
 const OUTPUTS_BUCKET = "alloy-outputs";
 /** Outputs up to this size travel inside the message. */
@@ -58,9 +55,14 @@ async function get(store, name) {
  * `name`, `max_threads` and `max_ram_mb`. `log` gets one line for each event.
  */
 export async function start(settings, log) {
+  // The key of a guest starts with its name. A guest has subjects of its own,
+  // gets its replies in a place of its own, and cannot use the stores.
+  const [seed, guest] = settings.key.split(".").reverse();
+  const subject = (name) => (guest ? `alloy.guest.${guest}.${name}` : `alloy.${name}`);
   const client = await wsconnect({
     servers: settings.server,
-    authenticator: nkeyAuthenticator(new TextEncoder().encode(settings.key)),
+    authenticator: nkeyAuthenticator(new TextEncoder().encode(seed)),
+    ...(guest && { inboxPrefix: `_INBOX_${guest}` }),
     // The server or the network may be away for a long time.
     maxReconnectAttempts: -1,
   });
@@ -68,6 +70,22 @@ export async function start(settings, log) {
   const stores = new Objm(jetstream(client, { checkAPI: false }));
   const jobs = await stores.open(JOBS_BUCKET, false);
   const outputs = await stores.open(OUTPUTS_BUCKET, false);
+
+  /** Downloads an object of a job. The master gives it to a guest, in pieces. */
+  async function load(name) {
+    if (!guest) return get(jobs, name);
+    const parts = [];
+    for (let size = 1, offset = 0; offset < size; ) {
+      const request = JSON.stringify({ object: name, offset });
+      const reply = (await client.request(subject("fetch"), request, { timeout: REQUEST_WAIT })).json();
+      const part = fromText(reply.data);
+      if (!part.length && offset < reply.size) throw new Error(`${name} came incomplete`);
+      parts.push(part);
+      offset += part.length;
+      size = reply.size;
+    }
+    return new Uint8Array(await new Blob(parts).arrayBuffer());
+  }
 
   /** Changes every time the worker starts. */
   const session = crypto.randomUUID();
@@ -128,7 +146,7 @@ export async function start(settings, log) {
       free,
     };
     try {
-      const answer = await client.request(WORK_SUBJECT, JSON.stringify(request), { timeout: REQUEST_WAIT });
+      const answer = await client.request(subject("work"), JSON.stringify(request), { timeout: REQUEST_WAIT });
       return answer.json();
     } catch {
       return null;
@@ -163,12 +181,12 @@ export async function start(settings, log) {
   async function report(job, body) {
     // Masters before version 2 do not confirm.
     if (job.protocol < 2) {
-      client.publish(RESULT_SUBJECT, body);
+      client.publish(subject("results"), body);
       return true;
     }
     for (let attempt = 0; attempt < REPORT_ATTEMPTS; attempt++) {
       try {
-        await client.request(RESULT_SUBJECT, body, { timeout: REPORT_WAIT });
+        await client.request(subject("results"), body, { timeout: REPORT_WAIT });
         return true;
       } catch {}
     }
@@ -185,7 +203,7 @@ export async function start(settings, log) {
       await sleep(lease / 3);
       if (run.done) return;
       try {
-        const answer = await client.request(HEARTBEAT_SUBJECT, body, { timeout: lease / 3 });
+        const answer = await client.request(subject("heartbeat"), body, { timeout: lease / 3 });
         if (answer.string() === "false") return "the master does not want it anymore";
         answered = performance.now();
       } catch {
@@ -205,11 +223,12 @@ export async function start(settings, log) {
 
     const [code, input] = await Promise.all([
       moduleOf(job.module),
-      inline === null ? get(jobs, job.inputs[0]) : fromText(inline),
+      inline === null ? load(job.inputs[0]) : fromText(inline),
     ]);
     const output = await execute(run, code, input);
     if (!(output instanceof Uint8Array)) return output;
     if (output.length <= INLINE_LIMIT) return { status: "SUCCESS", output: "", data: toText(output) };
+    if (guest) return rejected("the output is too big for a guest, which sends it inside the message", false);
     // Each attempt has its own name, so a slow worker cannot replace an output.
     const name = `${job.job_id}/output-${job.attempt}`;
     await outputs.putBlob({ name }, output);
@@ -221,7 +240,7 @@ export async function start(settings, log) {
     if (!modules.has(name)) {
       // Old batches are not coming back.
       if (modules.size >= MAX_MODULES) modules.clear();
-      const code = get(jobs, name);
+      const code = load(name);
       code.catch(() => modules.delete(name));
       modules.set(name, code);
     }

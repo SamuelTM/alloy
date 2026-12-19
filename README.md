@@ -151,6 +151,47 @@ websocket {
 
 This was tried in Chrome on a computer, and on one phone.
 
+## Let a guest help
+
+A guest is a browser that is not yours, like the one of a friend. It works for
+the cluster with a key of its own, which you can take away.
+
+1. On the main computer, create the guest:
+
+   ```bash
+   ./target/release/alloy-setup guest ana
+   ```
+
+   This prints the key of the guest, once, and adds the guest to
+   `cluster/server/nats.conf`. Then make the server read that file again: restart
+   it, or send it the signal HUP, like `docker compose kill -s HUP nats`.
+
+2. The guest opens the page of the worker, and pastes that key as the worker key.
+
+A guest only gets WebAssembly jobs. It sees the code and the input of the jobs it
+gets, and nothing else: not the stores, and not what the other machines get.
+
+**The master checks guests.** The first job of a guest, and one in ten after
+that, is a job that a machine of yours has finished. The guest cannot tell which
+ones. If it gives another output, no master gives it jobs anymore, and your
+script stops with an error, because other results of that guest may be wrong too.
+Then take its key away, which also closes its connection:
+
+```bash
+./target/release/alloy-setup revoke ana
+```
+
+What to know before you count on this:
+
+- A guest waits until a machine of yours has finished a job of the same batch.
+  With guests only, nothing runs.
+- A guest that changes one result in a thousand can go unnoticed for a long time.
+- The outputs of a guest go up to 256 KB.
+- A job gives the same output on every machine, unless it writes the bytes of a
+  float that is not a number. Such a job would look like a guest that cheats.
+- A name that was banned stays banned. Invite that person again with another name.
+- Only the page of the worker takes the key of a guest, not `alloy-worker`.
+
 ## Keep it running
 
 A worker that starts before the server waits for it, so the order does not matter.

@@ -7,9 +7,10 @@ import re
 import subprocess
 import threading
 
+import alloy
 import pytest
 
-from conftest import FOLDER, PORT, ROOT, WEB_SOCKET, WORKER_ACCESS
+from conftest import FOLDER, GUESTS, MASTER_ACCESS, PORT, ROOT, WEB_SOCKET, WORKER_ACCESS
 
 playwright = pytest.importorskip("playwright.sync_api")
 
@@ -45,7 +46,8 @@ def page_server():
 @pytest.fixture
 def page(browser, page_server):
     """The page of the worker. It is closed at the end of the test."""
-    page = browser.new_page()
+    # Also for what a test asks the server for by itself.
+    page = browser.new_page(ignore_https_errors=True)
     page.goto(page_server)
     yield page
     page.close()
@@ -77,10 +79,10 @@ def wait_for(page, action):
 
 @pytest.fixture
 def start_browser_worker(page):
-    def start(threads=1, ram_mb=1000):
+    def start(threads=1, ram_mb=1000, guest=None):
         key = re.search('key = "(.*)"', (WORKER_ACCESS / "cluster.toml").read_text())
         page.fill("#server", f"wss://localhost:{PORT + WEB_SOCKET}")
-        page.fill("#key", key.group(1))
+        page.fill("#key", GUESTS[guest] if guest else key.group(1))
         page.fill("#device-ram", "8000")
         page.fill("#ram", str(ram_mb))
         page.fill("#device-threads", "8")
@@ -151,3 +153,46 @@ def test_memory_of_a_module_stops_at_the_limit(page):
         }"""
     )
     assert result == "SharedArrayBuffer 131072"
+
+
+# Enough work for a machine of the owner and a guest to share.
+RANGES = [f"{first} {first + 500_000}".encode() for first in range(0, 20_000_000, 500_000)]
+
+
+def test_guest_runs_jobs_like_those_that_a_machine_of_the_owner_finished(
+    start_browser_worker, start_worker, cluster, primes, wait_for_error
+):
+    page = start_browser_worker(threads=4, guest="guest")
+    batch = cluster.map(primes, RANGES, ram_mb=16)
+    assert "Guests only get" in wait_for_error("NO_ELIGIBLE_WORKER")
+
+    start_worker(native=False)
+    results = wait_for(page, lambda: [(int(count), batch.worker) for count in batch])
+    assert sum(count for count, _ in results) == 1270607
+    # The master takes the name of the guest from its key, not from what it says.
+    assert {worker for _, worker in results} == {"worker-0", "guest"}
+
+
+def test_guest_that_changes_a_result_gets_no_more_jobs(
+    page, start_browser_worker, start_worker, cluster, primes
+):
+    def cheat(route):
+        response = route.fetch()
+        honest = "place.slice()"
+        assert honest in response.text()
+        route.fulfill(response=response, body=response.text().replace(honest, f"{honest}.fill(55)"))
+
+    page.route("**/job.js", cheat)
+    start_worker(native=False)
+    start_browser_worker(threads=4, guest="cheater")
+    batch = cluster.map(primes, RANGES, ram_mb=16)
+    # The first job of a guest is one whose result the master knows.
+    with pytest.raises(RuntimeError, match="the guest cheater gave a wrong result"):
+        wait_for(page, lambda: list(batch))
+    with pytest.raises(RuntimeError, match="alloy-setup revoke cheater"):
+        cluster.map(primes, RANGES, ram_mb=16)
+
+    # The ban is in the server, so another master does not give it jobs either.
+    again = alloy.connect(MASTER_ACCESS).map(primes, RANGES, ram_mb=16)
+    assert wait_for(page, lambda: {again.worker for _ in again}) == {"worker-0"}
+

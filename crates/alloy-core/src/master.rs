@@ -1,10 +1,11 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::log::log;
 use anyhow::{Context, Result, anyhow, ensure};
+use async_nats::jetstream::{self, kv};
 use async_nats::{Client, Subscriber};
 use futures_util::StreamExt;
 use futures_util::stream::FuturesOrdered;
@@ -16,9 +17,9 @@ use uuid::Uuid;
 use crate::access;
 use crate::environment::hash;
 use crate::protocol::{
-    Engine, EnvironmentRef, HEARTBEAT_SUBJECT, Heartbeat, INLINE_LIMIT, JobRequest, JobResponse,
-    PROTOCOL, RESULT_SUBJECT, Stores, WORK_SUBJECT, WorkRequest, find, from_text, get, put,
-    to_text,
+    Engine, EnvironmentRef, FETCH_CHUNK, FETCH_SUBJECT, FetchReply, FetchRequest,
+    HEARTBEAT_SUBJECT, Heartbeat, INLINE_LIMIT, JobRequest, JobResponse, PROTOCOL, RESULT_SUBJECT,
+    Stores, WORK_SUBJECT, WorkRequest, find, from_text, get, guest_of, guest_subject, put, to_text,
 };
 use crate::queue::{Delivery, Finished, Job, JobOptions, Output, Queue, Stored};
 
@@ -29,6 +30,8 @@ const TRANSFERS: usize = 16;
 /// Workers need a moment to show up before warning that none can run a job.
 const STUCK_WARNING_DELAY: Duration = Duration::from_secs(5);
 const STUCK_WARNING_INTERVAL: Duration = Duration::from_secs(60);
+/// Guests that gave a wrong result, by name. It outlives the masters.
+const BANS_BUCKET: &str = "alloy-bans";
 
 /// Connection to the cluster. It hands jobs to the workers that ask for them.
 pub struct Cluster {
@@ -46,16 +49,41 @@ impl Cluster {
             .await
             .context("this key cannot manage the cluster")?;
         let queue = Arc::new(Mutex::new(Queue::default()));
+        let bans = jetstream::new(client.clone());
+        let bans = bans.create_key_value(kv::Config {
+            bucket: BANS_BUCKET.into(),
+            ..Default::default()
+        });
+        let bans = Arc::new(Bans {
+            store: bans.await?,
+            known: Mutex::default(),
+        });
 
-        let results = client.subscribe(RESULT_SUBJECT).await?;
-        let heartbeats = client.subscribe(HEARTBEAT_SUBJECT).await?;
         let mut tasks = JoinSet::new();
-        let collect = collect_results(results, client.clone(), stores.clone(), queue.clone());
-        tasks.spawn(collect);
-        tasks.spawn(renew_leases(heartbeats, client.clone(), queue.clone()));
+        // Guests have subjects of their own, which say who they are.
+        for guests in [false, true] {
+            let subject = |subject: &str| match guests {
+                true => guest_subject("*", subject),
+                false => subject.to_string(),
+            };
+            let results = client.subscribe(subject(RESULT_SUBJECT)).await?;
+            let heartbeats = client.subscribe(subject(HEARTBEAT_SUBJECT)).await?;
+            let shared = (client.clone(), stores.clone(), queue.clone());
+            tasks.spawn(collect_results(results, shared, bans.clone()));
+            tasks.spawn(renew_leases(heartbeats, client.clone(), queue.clone()));
+            let work = subject(WORK_SUBJECT);
+            tasks.spawn(hand_out_jobs(
+                work,
+                client.clone(),
+                queue.clone(),
+                bans.clone(),
+            ));
+        }
+        let fetches = client.subscribe(guest_subject("*", FETCH_SUBJECT)).await?;
+        let shared = (client.clone(), stores.clone(), queue.clone());
+        tasks.spawn(serve_objects(fetches, shared));
         tasks.spawn(expire_leases(stores.clone(), queue.clone()));
         tasks.spawn(warn_about_stuck_jobs(queue.clone()));
-        tasks.spawn(hand_out_jobs(client, queue.clone()));
         Ok(Arc::new(Self {
             stores,
             queue,
@@ -70,6 +98,9 @@ impl Cluster {
         inputs: &[Vec<u8>],
         options: &JobOptions,
     ) -> Result<Batch> {
+        if let Some(error) = self.queue.lock().unwrap().stopped() {
+            return Err(anyhow!("{error}"));
+        }
         let engine = Engine::of(module);
         if engine == Engine::Wasm {
             let needs = &options.resources;
@@ -227,7 +258,7 @@ impl Batch {
 /// NATS sends each request to one master of the group, so two scripts never hand
 /// two jobs to the same request. A master without pending jobs leaves the group,
 /// so that the requests go to the masters that have some.
-async fn hand_out_jobs(client: Client, queue: Arc<Mutex<Queue>>) {
+async fn hand_out_jobs(subject: String, client: Client, queue: Arc<Mutex<Queue>>, bans: Arc<Bans>) {
     let has_pending = || queue.lock().unwrap().has_pending();
     let mut warned = HashSet::new();
     loop {
@@ -235,7 +266,7 @@ async fn hand_out_jobs(client: Client, queue: Arc<Mutex<Queue>>) {
             tokio::time::sleep(PENDING_CHECK).await;
         }
         let group = "masters".into();
-        let Ok(mut requests) = client.queue_subscribe(WORK_SUBJECT, group).await else {
+        let Ok(mut requests) = client.queue_subscribe(subject.clone(), group).await else {
             tokio::time::sleep(LEASE_CHECK).await;
             continue;
         };
@@ -251,12 +282,22 @@ async fn hand_out_jobs(client: Client, queue: Arc<Mutex<Queue>>) {
                 Err(_) => continue,
             };
             let Some(reply) = message.reply else { continue };
-            let Some(work) = parse::<WorkRequest>(&message.payload) else {
+            let Some(mut work) = parse::<WorkRequest>(&message.payload) else {
                 continue;
             };
+            let guest = guest_of(&message.subject);
+            if let Some(guest) = guest {
+                name_guest(guest, &mut work.worker, &mut work.session);
+            }
+            let banned = match guest {
+                Some(guest) => bans.has(guest).await,
+                None => false,
+            };
             // It would misread the jobs, or this master would misread its answers.
-            let request = if work.protocol == PROTOCOL {
-                queue.lock().unwrap().take(&work, Instant::now())
+            let request = if banned {
+                None
+            } else if work.protocol == PROTOCOL {
+                queue.lock().unwrap().take(&work, guest, Instant::now())
             } else {
                 if warned.insert(work.session) {
                     log(format!(
@@ -294,7 +335,7 @@ async fn expire_leases(stores: Stores, queue: Arc<Mutex<Queue>>) {
         tokio::time::sleep(LEASE_CHECK).await;
         let finished = queue.lock().unwrap().expire(Instant::now());
         for job in finished {
-            tokio::spawn(deliver(stores.clone(), job));
+            tokio::spawn(deliver(stores.clone(), queue.clone(), job));
         }
     }
 }
@@ -316,33 +357,128 @@ async fn warn_about_stuck_jobs(queue: Arc<Mutex<Queue>>) {
     }
 }
 
-async fn collect_results(
-    mut results: Subscriber,
-    client: Client,
-    stores: Stores,
-    queue: Arc<Mutex<Queue>>,
-) {
+/// What the tasks of a master share.
+type Shared = (Client, Stores, Arc<Mutex<Queue>>);
+
+/// A guest says its own name and session, which could be those of someone else.
+/// The master uses the name that NATS proves instead.
+fn name_guest(guest: &str, worker: &mut String, session: &mut String) {
+    *worker = guest.into();
+    *session = format!("{guest} {session}");
+}
+
+/// Guests that get no more jobs from any master.
+struct Bans {
+    store: kv::Store,
+    /// What the store said about each guest.
+    known: Mutex<HashMap<String, bool>>,
+}
+
+impl Bans {
+    /// Asks the store once for each guest. A store that does not answer counts
+    /// as a ban for now, since a banned guest must not get a job.
+    async fn has(&self, guest: &str) -> bool {
+        if let Some(banned) = self.known.lock().unwrap().get(guest) {
+            return *banned;
+        }
+        let Ok(entry) = self.store.get(guest).await else {
+            return true;
+        };
+        let mut known = self.known.lock().unwrap();
+        *known.entry(guest.into()).or_insert(entry.is_some())
+    }
+
+    async fn add(&self, guest: &str) {
+        self.known.lock().unwrap().insert(guest.into(), true);
+        if let Err(error) = self.store.put(guest, "".into()).await {
+            log(format!("alloy: could not save the ban of {guest}: {error}"));
+        }
+    }
+}
+
+async fn collect_results(mut results: Subscriber, shared: Shared, bans: Arc<Bans>) {
+    let (client, stores, queue) = shared;
     while let Some(message) = results.next().await {
-        let Some(response) = parse::<JobResponse>(&message.payload) else {
+        let Some(mut response) = parse::<JobResponse>(&message.payload) else {
             continue;
         };
-        let (mine, finished) = {
+        let guest = guest_of(&message.subject);
+        if let Some(guest) = guest {
+            name_guest(guest, &mut response.worker, &mut response.session);
+        }
+        let (mine, honest, finished) = {
             let mut queue = queue.lock().unwrap();
             let mine = queue.has(&response.job_id);
-            (mine, queue.finish(response, Instant::now()))
+            let honest = queue.finish_check(&response, guest);
+            let finished = match honest {
+                Some(_) => None,
+                None => queue.finish(response, guest, Instant::now()),
+            };
+            (mine, honest, finished)
         };
         // The worker sends the result again until its master confirms it.
         if let (true, Some(reply)) = (mine, message.reply) {
             let _ = client.publish(reply, "".into()).await;
         }
         if let Some(job) = finished {
-            tokio::spawn(deliver(stores.clone(), job));
+            tokio::spawn(deliver(stores.clone(), queue.clone(), job));
+        }
+        if let (Some(false), Some(guest)) = (honest, guest) {
+            bans.add(guest).await;
+            // Nobody knows which of its other results are wrong.
+            let error = format!(
+                "stopped: the guest {guest} gave a wrong result to a job whose result was \
+                 known. It gets no more jobs, and other results that it gave may be wrong \
+                 too. Take its key away on the server with: alloy-setup revoke {guest}"
+            );
+            log(format!("alloy: {error}"));
+            let stopped = queue.lock().unwrap().stop(&error);
+            for job in stopped {
+                tokio::spawn(deliver(stores.clone(), queue.clone(), job));
+            }
         }
     }
 }
 
+/// Gives a guest the objects of the jobs that it has, in pieces. Only the master
+/// of those jobs answers.
+// shortcut: one request at a time, and each one reads the whole object unless it
+// is the same as the last. Read ranges from the store if guests get big inputs.
+async fn serve_objects(mut requests: Subscriber, (client, stores, queue): Shared) {
+    let mut last: Option<(String, Vec<u8>)> = None;
+    while let Some(message) = requests.next().await {
+        let (Some(guest), Some(reply)) = (guest_of(&message.subject), message.reply) else {
+            continue;
+        };
+        let Some(request) = parse::<FetchRequest>(&message.payload) else {
+            continue;
+        };
+        if !queue.lock().unwrap().guest_reads(guest, &request.object) {
+            continue;
+        }
+        if last
+            .as_ref()
+            .is_none_or(|(name, _)| *name != request.object)
+        {
+            let Ok(data) = get(&stores.jobs, &request.object).await else {
+                continue;
+            };
+            last = Some((request.object, data));
+        }
+        let Some((_, data)) = &last else { continue };
+        let start = data.len().min(request.offset as usize);
+        let end = data.len().min(start + FETCH_CHUNK);
+        let body = FetchReply {
+            size: data.len() as u64,
+            data: to_text(&data[start..end]),
+        };
+        let body = serde_json::to_vec(&body).expect("replies are valid JSON");
+        let _ = client.publish(reply, body.into()).await;
+    }
+}
+
 /// Sends the output to the caller and deletes the objects of the job.
-async fn deliver(stores: Stores, (job, result): Finished) {
+async fn deliver(stores: Stores, queue: Arc<Mutex<Queue>>, (job, result): Finished) {
     let output = match result {
         Ok(Stored::Inline(text)) => from_text(&text),
         Ok(Stored::Object(name)) => {
@@ -363,6 +499,10 @@ async fn deliver(stores: Stores, (job, result): Finished) {
             "alloy: could not save the output of job {}: {error}",
             job.index
         ));
+    }
+    // The output of a machine of the owner is what a guest must give as well.
+    if let (None, Ok(data)) = (&job.guest, &output) {
+        queue.lock().unwrap().add_bait(&job.request, data);
     }
     // The receiver is gone if the caller stopped reading the batch.
     let _ = job.sender.send((job.index, output, job.worker));

@@ -6,9 +6,10 @@ use std::path::Path;
 
 use alloy_core::access::{ACCESS_FILE, Access, CA_FILE};
 use alloy_core::protocol::{
-    HEARTBEAT_SUBJECT, JOBS_BUCKET, OUTPUTS_BUCKET, RESULT_SUBJECT, WORK_SUBJECT,
+    HEARTBEAT_SUBJECT, JOBS_BUCKET, OUTPUTS_BUCKET, RESULT_SUBJECT, WORK_SUBJECT, guest_inbox,
+    guest_subject,
 };
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail, ensure};
 use nkeys::KeyPair as NatsKey;
 use rcgen::{
     BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
@@ -28,13 +29,28 @@ fn main() -> Result<()> {
     let hosts: Vec<String> = std::env::args().skip(1).collect();
     let Some(host) = hosts.first().filter(|host| !host.starts_with('-')) else {
         eprintln!(
-            "Usage: alloy-setup HOST [OTHER_HOST...]\n\n\
+            "Usage: alloy-setup HOST [OTHER_HOST...]\n       \
+                    alloy-setup guest NAME [FOLDER]\n       \
+                    alloy-setup revoke NAME [FOLDER]\n\n\
              Creates the folder `cluster`. HOST is the name or IP address that the machines\n\
              use to reach this one, or `localhost` to try alloy on a single machine.\n\
-             If the folder exists, only the address changes, and the keys stay."
+             If the folder exists, only the address changes, and the keys stay.\n\n\
+             `guest` creates a key for someone else, who can only run jobs that the master\n\
+             checks. `revoke` takes that key away. FOLDER has the nats.conf of the server,\n\
+             and is `cluster/server` if left out."
         );
         std::process::exit(2);
     };
+    if let [command, name, folder @ ..] = &hosts[..]
+        && (command == "guest" || command == "revoke")
+    {
+        let folder = folder.first().map_or("cluster/server", String::as_str);
+        return change_guests(
+            command == "guest",
+            name,
+            &Path::new(folder).join("nats.conf"),
+        );
+    }
     let root = Path::new("cluster");
     if root.exists() {
         return change_address(root, host, &hosts);
@@ -94,6 +110,72 @@ fn change_address(root: &Path, host: &str, hosts: &[String]) -> Result<()> {
            the address in the `url` of cluster.toml"
     );
     Ok(())
+}
+
+/// Gives a key to a guest, or takes it away.
+fn change_guests(add: bool, name: &str, path: &Path) -> Result<()> {
+    let config =
+        fs::read_to_string(path).with_context(|| format!("could not read {}", path.display()))?;
+    let again = "The server reads its file again when it starts, or when it gets the signal HUP.";
+    if !add {
+        fs::write(path, remove_guest(&config, name)?)?;
+        println!(
+            "The key of the guest {name} is gone from {}.\n{again}",
+            path.display()
+        );
+        return Ok(());
+    }
+    let key = NatsKey::new_user();
+    fs::write(path, add_guest(&config, name, &key.public_key())?)?;
+    println!(
+        "Created the guest {name} in {}.\n{again}\n\n\
+         This is the key of the guest. It is not saved anywhere:\n\n  {name}.{}\n\n\
+         The guest pastes it as the worker key in the page of the worker. It only gets\n\
+         WebAssembly jobs, and sees the code and the input of those jobs.",
+        path.display(),
+        key.seed()?
+    );
+    Ok(())
+}
+
+/// Where the block of a guest starts and ends in the configuration.
+fn guest_marks(name: &str) -> (String, String) {
+    (
+        format!("    # Guest {name}\n"),
+        format!("    # End of guest {name}\n"),
+    )
+}
+
+/// A guest can only use subjects with its name, so the master knows who it is,
+/// and the guest cannot read what the master says to the others.
+fn add_guest(config: &str, name: &str, public_key: &str) -> Result<String> {
+    let valid = |char: char| char.is_ascii_lowercase() || char.is_ascii_digit() || char == '-';
+    ensure!(
+        !name.is_empty() && name.len() <= 32 && name.chars().all(valid),
+        "the name of a guest has up to 32 lowercase letters, digits and hyphens"
+    );
+    let (start, end) = guest_marks(name);
+    ensure!(!config.contains(&start), "there is a guest {name} already");
+    // The list of users ends here.
+    let list_end = "  ]\n}";
+    let at = config
+        .rfind(list_end)
+        .context("this nats.conf has no list of users like the one that alloy-setup creates")?;
+    let block = format!(
+        "{start}    {{\n      nkey: {public_key}\n      permissions: {{\n        \
+         publish: [\"{}\"]\n        subscribe: [\"{}.>\"]\n      }}\n    }}\n{end}",
+        guest_subject(name, ">"),
+        guest_inbox(name),
+    );
+    Ok(format!("{}{block}{}", &config[..at], &config[at..]))
+}
+
+fn remove_guest(config: &str, name: &str) -> Result<String> {
+    let (start, end) = guest_marks(name);
+    let (Some(from), Some(to)) = (config.find(&start), config.find(&end)) else {
+        bail!("there is no guest {name}");
+    };
+    Ok(format!("{}{}", &config[..from], &config[to + end.len()..]))
 }
 
 fn ca_params() -> Result<CertificateParams> {
@@ -209,4 +291,29 @@ fn write_private(path: &Path, text: &str) -> Result<()> {
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     options.open(path)?.write_all(text.as_bytes())?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn guest_comes_and_goes_without_touching_the_others() {
+        let config = nats_config(&NatsKey::new_user(), &NatsKey::new_user());
+        let with_ana = add_guest(&config, "ana", "UANA").unwrap();
+        let with_both = add_guest(&with_ana, "bob-2", "UBOB").unwrap();
+        // Each guest can only use its own subjects.
+        assert!(with_both.contains("publish: [\"alloy.guest.bob-2.>\"]"));
+        assert!(with_both.contains("subscribe: [\"_INBOX_bob-2.>\"]"));
+        assert!(with_both.ends_with("  ]\n}\n"));
+
+        assert!(add_guest(&with_both, "ana", "UOTHER").is_err());
+        assert!(add_guest(&config, "Ana Maria", "UANA").is_err());
+        assert!(add_guest(&config, "*", "UANA").is_err());
+        assert!(remove_guest(&config, "ana").is_err());
+
+        let without_ana = remove_guest(&with_both, "ana").unwrap();
+        assert!(!without_ana.contains("UANA") && without_ana.contains("UBOB"));
+        assert_eq!(remove_guest(&without_ana, "bob-2").unwrap(), config);
+    }
 }

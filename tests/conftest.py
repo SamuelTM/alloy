@@ -23,6 +23,8 @@ FOLDER = Path(tempfile.mkdtemp(prefix="alloy-tests-")).resolve()
 NATS = os.environ.get("ALLOY_TEST_NATS")
 MASTER_ACCESS = FOLDER / "cluster/master"
 WORKER_ACCESS = FOLDER / "cluster/worker"
+# Keys of the guests of the cluster, by name. The second one gets banned.
+GUESTS = {"guest": "", "cheater": ""}
 
 
 def start_server(port: int) -> str | subprocess.Popen:
@@ -74,6 +76,10 @@ def server():
     subprocess.run([SETUP, "localhost"], cwd=FOLDER, check=True)
     for access in MASTER_ACCESS, WORKER_ACCESS:
         use_port(access, PORT)
+    for name in GUESTS:
+        command = [SETUP, "guest", name, FOLDER / "cluster/server"]
+        said = subprocess.run(command, check=True, capture_output=True, text=True)
+        GUESTS[name] = re.search(rf"{name}\.\w+", said.stdout).group()
     container = start_server(PORT)
     try:
         connect_when_ready(MASTER_ACCESS)
