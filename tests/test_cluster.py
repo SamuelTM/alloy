@@ -391,16 +391,32 @@ os.kill(os.getpid(), 9)
     assert len(log.read_text().splitlines()) == total + 6
 
 
-@pytest.mark.skipif(os.name == "nt", reason="needs a Unix terminal")
 def test_paused_terminal_does_not_stop_the_worker(start_worker, cluster, module):
-    import pty
-    import termios
+    # A paused terminal takes nothing, so whoever writes to it waits. Selecting
+    # text in a Windows console pauses it. A full pipe that nobody reads makes a
+    # program wait in the same way, on every system.
+    reader, writer = os.pipe()
+    written = []
 
-    # Selecting text in a Windows console pauses the program the same way.
-    controller, terminal = pty.openpty()
-    termios.tcflow(terminal, termios.TCOOFF)
-    start_worker(threads=4, output=terminal)
+    def fill():
+        try:
+            while True:
+                written.append(os.write(writer, bytes(1024)))
+        except OSError:
+            pass
+
+    filling = threading.Thread(target=fill, daemon=True)
+    filling.start()
+    # It is full when no more goes in.
+    count = -1
+    while count != len(written):
+        count = len(written)
+        time.sleep(0.2)
+
+    start_worker(threads=4, output=writer)
     inputs = [b"%d" % i for i in range(40)]
     assert list(cluster.map(module(ECHO), inputs, ram_mb=100)) == inputs
-    os.close(terminal)
-    os.close(controller)
+    # Without a reader, the write that waits fails, and its thread ends.
+    os.close(reader)
+    filling.join()
+    os.close(writer)
