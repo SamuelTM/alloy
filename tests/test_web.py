@@ -79,7 +79,7 @@ def wait_for(page, action):
 
 @pytest.fixture
 def start_browser_worker(page):
-    def start(threads=1, ram_mb=1000, guest=None):
+    def start(threads=1, ram_mb=1000, guest=None, page=page):
         key = re.search('key = "(.*)"', (WORKER_ACCESS / "cluster.toml").read_text())
         page.fill("#server", f"wss://localhost:{PORT + WEB_SOCKET}")
         page.fill("#key", GUESTS[guest] if guest else key.group(1))
@@ -159,22 +159,40 @@ def test_memory_of_a_module_stops_at_the_limit(page):
 RANGES = [f"{first} {first + 500_000}".encode() for first in range(0, 20_000_000, 500_000)]
 
 
-def test_guest_runs_jobs_like_those_that_a_machine_of_the_owner_finished(
-    start_browser_worker, start_worker, cluster, primes, wait_for_error
+def test_guest_runs_jobs_and_a_machine_of_the_owner_runs_some_as_well(
+    start_browser_worker, start_worker, primes
 ):
     page = start_browser_worker(threads=4, guest="guest")
-    batch = cluster.map(primes, RANGES, ram_mb=16)
-    assert "Guests only get" in wait_for_error("NO_ELIGIBLE_WORKER")
+    alone = alloy.connect(MASTER_ACCESS, check_guests=0).map(primes, RANGES, ram_mb=16)
+    # The master takes the name of the guest from its key, not from what it says.
+    assert wait_for(page, lambda: {alone.worker for _ in alone}) == {"guest"}
 
     start_worker(native=False)
+    batch = alloy.connect(MASTER_ACCESS, check_guests=0.5).map(primes, RANGES, ram_mb=16)
     results = wait_for(page, lambda: [(int(count), batch.worker) for count in batch])
     assert sum(count for count, _ in results) == 1270607
-    # The master takes the name of the guest from its key, not from what it says.
     assert {worker for _, worker in results} == {"worker-0", "guest"}
 
 
+def test_two_guests_run_the_jobs_of_each_other(
+    browser, page_server, start_browser_worker, primes
+):
+    other = browser.new_page(ignore_https_errors=True)
+    other.goto(page_server)
+    page = start_browser_worker(threads=2, guest="guest")
+    start_browser_worker(threads=2, guest="pair", page=other)
+    batch = alloy.connect(MASTER_ACCESS, check_guests=0).map(primes, RANGES, ram_mb=16)
+    results = wait_for(page, lambda: [(int(count), batch.worker) for count in batch])
+    done = [int(each.locator("#finished").inner_text().split()[0]) for each in (page, other)]
+    other.close()
+    assert sum(count for count, _ in results) == 1270607
+    assert {worker for _, worker in results} <= {"guest", "pair"}
+    # No machine of the owner is there, and the guests ran jobs twice.
+    assert sum(done) > len(RANGES)
+
+
 def test_guest_that_changes_a_result_gets_no_more_jobs(
-    page, start_browser_worker, start_worker, cluster, primes
+    page, start_browser_worker, start_worker, primes
 ):
     def cheat(route):
         response = route.fetch()
@@ -185,8 +203,9 @@ def test_guest_that_changes_a_result_gets_no_more_jobs(
     page.route("**/job.js", cheat)
     start_worker(native=False)
     start_browser_worker(threads=4, guest="cheater")
+    # A machine of the owner runs every job of the guest as well.
+    cluster = alloy.connect(MASTER_ACCESS, check_guests=1)
     batch = cluster.map(primes, RANGES, ram_mb=16)
-    # The first job of a guest is one whose result the master knows.
     with pytest.raises(RuntimeError, match="the guest cheater gave a wrong result"):
         wait_for(page, lambda: list(batch))
     with pytest.raises(RuntimeError, match="alloy-setup revoke cheater"):

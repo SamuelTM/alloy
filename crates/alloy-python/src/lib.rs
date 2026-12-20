@@ -46,11 +46,16 @@ impl Cluster {
     /// `threads`, `ram_mb` and `disk_mb` are what each job needs. It only goes to
     /// nodes with that much to spare, and fails if it uses more memory.
     /// `vram_mb` is GPU memory. Jobs that do not ask for it do not see the GPU.
-    /// A job that fails or loses its worker for `lease_s` is tried again, up to 3
-    /// times in total. One that takes longer than `timeout_s` fails at once.
+    /// A job that fails, takes longer than `timeout_s` or loses its worker for
+    /// `lease_s` is tried again, on another node if there is one, up to 3 times in
+    /// total. One that uses more memory than `ram_mb` fails at once.
+    /// With `copies`, a node of yours that has nothing to do runs a job that
+    /// another node is slow with, and the output that comes first counts. The
+    /// other node then stops the job. Turn it off for jobs that must not run
+    /// twice at the same time, like those that write to a shared folder.
     /// With `resume`, outputs are kept for a week, and jobs with the same module,
     /// packages and input are not run again. Use it to continue after a crash.
-    #[pyo3(signature = (module, inputs, *, env = None, threads = 1, ram_mb = 512, vram_mb = 0, disk_mb = 100, timeout_s = 3600.0, lease_s = 30.0, resume = false))]
+    #[pyo3(signature = (module, inputs, *, env = None, threads = 1, ram_mb = 512, vram_mb = 0, disk_mb = 100, timeout_s = 3600.0, lease_s = 30.0, resume = false, copies = true))]
     #[allow(clippy::too_many_arguments)]
     fn map(
         &self,
@@ -65,6 +70,7 @@ impl Cluster {
         timeout_s: f64,
         lease_s: f64,
         resume: bool,
+        copies: bool,
     ) -> PyResult<Batch> {
         if threads == 0 {
             return Err(PyValueError::new_err("threads must be at least 1"));
@@ -84,6 +90,7 @@ impl Cluster {
             },
             timeout: seconds("timeout_s", timeout_s)?,
             lease: seconds("lease_s", lease_s)?,
+            copies,
         };
         let module = std::fs::read(module)?;
         let batch = wait(py, self.0.map(&module, &inputs, &options))??;
@@ -123,10 +130,17 @@ impl Batch {
 }
 
 /// Connects to a cluster, with the folder `master` that `alloy-setup` created.
+///
+/// Another machine runs each job of a guest as well, and the two outputs must
+/// be equal. With two guests or more, they run the jobs of each other.
+/// `check_guests` is the share of those jobs that a machine of yours runs
+/// instead, from 0 to 1: with one guest, that share is all that is checked.
+/// A guest that gives a wrong output gets no more jobs, and the batch stops.
 #[pyfunction]
-#[pyo3(signature = (folder = PathBuf::from("cluster/master")))]
-fn connect(py: Python<'_>, folder: PathBuf) -> PyResult<Cluster> {
-    Ok(Cluster(wait(py, alloy_core::Cluster::connect(&folder))??))
+#[pyo3(signature = (folder = PathBuf::from("cluster/master"), *, check_guests = 0.25))]
+fn connect(py: Python<'_>, folder: PathBuf, check_guests: f64) -> PyResult<Cluster> {
+    let cluster = alloy_core::Cluster::connect(&folder, check_guests);
+    Ok(Cluster(wait(py, cluster)??))
 }
 
 #[pymodule]

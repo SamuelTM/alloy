@@ -43,12 +43,20 @@ pub struct Cluster {
 
 impl Cluster {
     /// Connects with the files that `alloy-setup` created in `folder`.
-    pub async fn connect(folder: &Path) -> Result<Arc<Self>> {
+    ///
+    /// Another machine runs each job of a guest as well, and the outputs must be
+    /// equal: another guest if there is one, and a machine of the owner for the
+    /// share `check_guests` of those jobs, from 0 to 1.
+    pub async fn connect(folder: &Path, check_guests: f64) -> Result<Arc<Self>> {
+        ensure!(
+            (0.0..=1.0).contains(&check_guests),
+            "check_guests goes from 0 to 1"
+        );
         let client = access::connect(folder, false).await?;
         let stores = Stores::create(&client)
             .await
             .context("this key cannot manage the cluster")?;
-        let queue = Arc::new(Mutex::new(Queue::default()));
+        let queue = Arc::new(Mutex::new(Queue::new(check_guests)));
         let bans = jetstream::new(client.clone());
         let bans = bans.create_key_value(kv::Config {
             bucket: BANS_BUCKET.into(),
@@ -82,7 +90,7 @@ impl Cluster {
         let fetches = client.subscribe(guest_subject("*", FETCH_SUBJECT)).await?;
         let shared = (client.clone(), stores.clone(), queue.clone());
         tasks.spawn(serve_objects(fetches, shared));
-        tasks.spawn(expire_leases(stores.clone(), queue.clone()));
+        tasks.spawn(expire_leases(stores.clone(), queue.clone(), bans));
         tasks.spawn(warn_about_stuck_jobs(queue.clone()));
         Ok(Arc::new(Self {
             stores,
@@ -210,7 +218,9 @@ impl Cluster {
             lease_ms: options.lease.as_millis() as u64,
         };
         let sender = batch.sender.clone();
-        Ok(Some(Job::new(request, index, sender, save_as)))
+        let mut job = Job::new(request, index, sender, save_as);
+        job.copies = options.copies;
+        Ok(Some(job))
     }
 }
 
@@ -330,13 +340,17 @@ async fn renew_leases(mut heartbeats: Subscriber, client: Client, queue: Arc<Mut
     }
 }
 
-async fn expire_leases(stores: Stores, queue: Arc<Mutex<Queue>>) {
+async fn expire_leases(stores: Stores, queue: Arc<Mutex<Queue>>, bans: Arc<Bans>) {
     loop {
         tokio::time::sleep(LEASE_CHECK).await;
-        let finished = queue.lock().unwrap().expire(Instant::now());
+        let (finished, caught) = {
+            let mut queue = queue.lock().unwrap();
+            (queue.expire(Instant::now()), queue.caught())
+        };
         for job in finished {
-            tokio::spawn(deliver(stores.clone(), queue.clone(), job));
+            tokio::spawn(deliver(stores.clone(), job));
         }
+        punish(caught, &bans, &stores, &queue).await;
     }
 }
 
@@ -406,36 +420,38 @@ async fn collect_results(mut results: Subscriber, shared: Shared, bans: Arc<Bans
         if let Some(guest) = guest {
             name_guest(guest, &mut response.worker, &mut response.session);
         }
-        let (mine, honest, finished) = {
+        let (mine, finished, caught) = {
             let mut queue = queue.lock().unwrap();
             let mine = queue.has(&response.job_id);
-            let honest = queue.finish_check(&response, guest);
-            let finished = match honest {
-                Some(_) => None,
-                None => queue.finish(response, guest, Instant::now()),
-            };
-            (mine, honest, finished)
+            let finished = queue.finish(response, guest, Instant::now());
+            (mine, finished, queue.caught())
         };
         // The worker sends the result again until its master confirms it.
         if let (true, Some(reply)) = (mine, message.reply) {
             let _ = client.publish(reply, "".into()).await;
         }
         if let Some(job) = finished {
-            tokio::spawn(deliver(stores.clone(), queue.clone(), job));
+            tokio::spawn(deliver(stores.clone(), job));
         }
-        if let (Some(false), Some(guest)) = (honest, guest) {
-            bans.add(guest).await;
-            // Nobody knows which of its other results are wrong.
-            let error = format!(
-                "stopped: the guest {guest} gave a wrong result to a job whose result was \
-                 known. It gets no more jobs, and other results that it gave may be wrong \
-                 too. Take its key away on the server with: alloy-setup revoke {guest}"
-            );
-            log(format!("alloy: {error}"));
-            let stopped = queue.lock().unwrap().stop(&error);
-            for job in stopped {
-                tokio::spawn(deliver(stores.clone(), queue.clone(), job));
-            }
+        punish(caught, &bans, &stores, &queue).await;
+    }
+}
+
+/// Bans the guests whose output differs from the one of a machine of the owner,
+/// and ends every job of this master.
+async fn punish(guests: Vec<String>, bans: &Bans, stores: &Stores, queue: &Mutex<Queue>) {
+    for guest in guests {
+        bans.add(&guest).await;
+        // Nobody knows which of the results that it gave alone are wrong.
+        let error = format!(
+            "stopped: the guest {guest} gave a wrong result to a job that a machine of yours \
+             ran as well. It gets no more jobs, and other results that it gave may be wrong \
+             too. Take its key away on the server with: alloy-setup revoke {guest}"
+        );
+        log(format!("alloy: {error}"));
+        let stopped = queue.lock().unwrap().stop(&error);
+        for job in stopped {
+            tokio::spawn(deliver(stores.clone(), job));
         }
     }
 }
@@ -478,7 +494,7 @@ async fn serve_objects(mut requests: Subscriber, (client, stores, queue): Shared
 }
 
 /// Sends the output to the caller and deletes the objects of the job.
-async fn deliver(stores: Stores, queue: Arc<Mutex<Queue>>, (job, result): Finished) {
+async fn deliver(stores: Stores, (job, result): Finished) {
     let output = match result {
         Ok(Stored::Inline(text)) => from_text(&text),
         Ok(Stored::Object(name)) => {
@@ -492,17 +508,14 @@ async fn deliver(stores: Stores, queue: Arc<Mutex<Queue>>, (job, result): Finish
         }
         Err(error) => Err(anyhow!("job {} {error}", job.index)),
     };
-    if let (Some(name), Ok(data)) = (&job.save_as, &output)
+    // What one guest alone gave may be wrong, so later batches do not reuse it.
+    if let (Some(name), Ok(data), true) = (&job.save_as, &output, job.confirmed)
         && let Err(error) = put(&stores.jobs, name, data).await
     {
         log(format!(
             "alloy: could not save the output of job {}: {error}",
             job.index
         ));
-    }
-    // The output of a machine of the owner is what a guest must give as well.
-    if let (None, Ok(data)) = (&job.guest, &output) {
-        queue.lock().unwrap().add_bait(&job.request, data);
     }
     // The receiver is gone if the caller stopped reading the batch.
     let _ = job.sender.send((job.index, output, job.worker));

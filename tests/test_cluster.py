@@ -121,12 +121,53 @@ def run(inputs):
     assert list(cluster.map(module(source), [b""] * 8)) == [b"ok"] * 8
 
 
-def test_timeout(start_worker, cluster, module):
+def test_job_that_is_too_long_for_every_node_fails_after_three_tries(
+    start_worker, cluster, module
+):
     start_worker()
     source = "def run(inputs):\n    while True: pass\n"
-    # It is not tried again, or the error would say how many times it failed.
-    with pytest.raises(RuntimeError, match="job 0 failed: Timeout"):
+    with pytest.raises(RuntimeError, match="job 0 failed 3 times, last error: Timeout"):
         next(cluster.map(module(source), [b""], timeout_s=0.5))
+
+
+# Writes its process id where the test can see it, then never ends on the first worker.
+STUCK_ON_FIRST_WORKER = f"""
+import os, time
+from pathlib import Path
+
+def run(inputs):
+    if {WORKER_NAME} == "worker-0":
+        Path(open(inputs[0]).read()).write_text(str(os.getpid()))
+        time.sleep(600)
+    return {WORKER_NAME}.encode()
+"""
+
+
+def test_job_that_runs_out_of_time_on_a_node_runs_on_another(
+    start_worker, cluster, module, tmp_path
+):
+    start_worker()
+    pid_file = tmp_path / "pid"
+    job = module(STUCK_ON_FIRST_WORKER)
+    batch = cluster.map(job, [str(pid_file).encode()], timeout_s=3, copies=False)
+    wait_until(pid_file.exists)
+    start_worker()
+    assert next(batch) == b"worker-1"
+
+
+def test_idle_node_runs_a_job_that_another_node_is_slow_with(
+    start_worker, cluster, module, tmp_path
+):
+    start_worker()
+    pid_file = tmp_path / "pid"
+    batch = cluster.map(module(STUCK_ON_FIRST_WORKER), [str(pid_file).encode()], lease_s=1)
+    wait_until(pid_file.exists)
+    start_worker()
+    assert next(batch) == b"worker-1"
+    assert batch.worker == "worker-1"
+    # The slow node hears that nobody waits for its run, and stops it.
+    pid = int(pid_file.read_text())
+    wait_until(lambda: not is_running(pid))
 
 
 def test_job_survives_the_death_of_its_worker(start_worker, cluster, module, tmp_path):

@@ -24,7 +24,7 @@ NATS = os.environ.get("ALLOY_TEST_NATS")
 MASTER_ACCESS = FOLDER / "cluster/master"
 WORKER_ACCESS = FOLDER / "cluster/worker"
 # Keys of the guests of the cluster, by name. The second one gets banned.
-GUESTS = {"guest": "", "cheater": ""}
+GUESTS = {"guest": "", "cheater": "", "pair": ""}
 
 
 def start_server(port: int) -> str | subprocess.Popen:

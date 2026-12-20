@@ -171,11 +171,21 @@ the cluster with a key of its own, which you can take away.
 A guest only gets WebAssembly jobs. It sees the code and the input of the jobs it
 gets, and nothing else: not the stores, and not what the other machines get.
 
-**The master checks guests.** The first job of a guest, and one in ten after
-that, is a job that a machine of yours has finished. The guest cannot tell which
-ones. If it gives another output, no master gives it jobs anymore, and your
-script stops with an error, because other results of that guest may be wrong too.
-Then take its key away, which also closes its connection:
+**The master checks guests.** Another machine runs the job of a guest as well,
+and the two outputs must be equal. Neither machine can tell which jobs these are.
+
+- With two guests or more, each job of a guest also goes to another guest. If
+  they disagree, a machine of yours runs the job and says who is right.
+- A machine of yours runs a share of those jobs instead, 1 in 4 unless you say
+  otherwise. With one guest, that share is all that is checked:
+
+  ```python
+  cluster = alloy.connect("cluster/master", check_guests=0.5)
+  ```
+
+A guest whose output differs from the one of your machine gets no more jobs from
+any master, and your script stops with an error, because other results of that
+guest may be wrong too. Then take its key away, which also closes its connection:
 
 ```bash
 ./target/release/alloy-setup revoke ana
@@ -183,9 +193,13 @@ Then take its key away, which also closes its connection:
 
 What to know before you count on this:
 
-- A guest waits until a machine of yours has finished a job of the same batch.
-  With guests only, nothing runs.
-- A guest that changes one result in a thousand can go unnoticed for a long time.
+- With one guest and `check_guests=0.25`, a wrong result is caught 1 time in 4.
+  `check_guests=1` catches all of them, and then the guest saves you no work.
+- Two guests that give the same wrong output are only caught by that share.
+- A job that two guests run ends when both answer, so the slower one counts. The
+  output of a machine of yours ends the job at once, and the guest is compared
+  with it when it answers.
+- With `resume`, the output of one guest alone is not kept for later batches.
 - The outputs of a guest go up to 256 KB.
 - A job gives the same output on every machine, unless it writes the bytes of a
   float that is not a number. Such a job would look like a guest that cheats.
@@ -290,10 +304,21 @@ for result in batch:
 **Survive a crash.** With `resume=True`, finished results are kept for a week. Run
 the same script again and it continues from where it stopped.
 
-**When things go wrong.** A job that fails or loses its machine is tried up to three
-times, on another machine if there is one. A job that runs out of time or memory
-fails at once. If no machine can take it, it waits, and alloy tells you why. When
-your script stops, its jobs stop too.
+**Do not wait for a slow machine.** When a machine of yours has nothing to do, it
+runs a job that another machine still has, starting with the oldest. The output
+that comes first counts, and the other machine then stops that job. Once some jobs
+of the batch have ended, only those that run longer than most of them are copied.
+Jobs that must not run twice at the same time, like those that write to a shared
+folder, need `copies=False`:
+
+```python
+batch = cluster.map("report.py", inputs, copies=False)
+```
+
+**When things go wrong.** A job that fails, runs out of time or loses its machine is
+tried up to three times, on another machine if there is one. A job that uses more
+memory than it declared fails at once. If no machine can take it, it waits, and
+alloy tells you why. When your script stops, its jobs stop too.
 
 ## Working on alloy
 

@@ -1,6 +1,6 @@
 //! Job bookkeeping of the master, free of network code.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc;
@@ -20,10 +20,9 @@ const REFUSAL_TIME: Duration = Duration::from_secs(10 * 60);
 const RETRY_TIME: Duration = Duration::from_secs(15);
 /// A worker that has not asked for work for this long is considered gone.
 const WORKER_TIMEOUT: Duration = Duration::from_secs(10);
-/// How often a guest gets a check in place of a new job, after its first one.
-const CHECK_ONE_IN: u128 = 10;
-/// How many finished jobs of each kind wait to become checks.
-const MAX_BAITS: usize = 16;
+/// How many kinds of job have their running times kept, and how many times of each.
+const KINDS_TIMED: usize = 64;
+const TIMES_KEPT: usize = 101;
 
 #[derive(Clone, Debug)]
 pub struct JobOptions {
@@ -33,6 +32,8 @@ pub struct JobOptions {
     pub resources: Resources,
     pub timeout: Duration,
     pub lease: Duration,
+    /// Whether an idle node runs a job that another node has, in case it ends first.
+    pub copies: bool,
 }
 
 pub type Output = anyhow::Result<Vec<u8>>;
@@ -49,15 +50,30 @@ pub struct Job {
     pub save_as: Option<String>,
     /// Name of the node that gave the output.
     pub worker: Option<String>,
+    /// Whether the output comes from a machine of the owner, or from two guests
+    /// that gave the same one. The output of one guest alone may be wrong.
+    pub confirmed: bool,
+    /// Whether an idle machine may run the job as well, in case it ends first.
+    pub copies: bool,
     failures: u32,
+    /// The last failure, for when the job gives up.
+    error: String,
+    /// When the current worker got the job.
+    started: Option<Instant>,
     /// Session of the worker that has the job, or had it last.
     holder: Option<String>,
     /// Name of that worker, if it is a guest.
-    pub guest: Option<String>,
+    guest: Option<String>,
     /// Sessions of the workers where the job failed.
     failed_on: Vec<String>,
-    /// When the current worker is considered lost. `None` while pending.
+    /// When the current worker is considered lost. `None` if no worker has the job.
     deadline: Option<Instant>,
+    /// Whether the job waits in `pending` for a worker.
+    queued: bool,
+    /// Outputs that wait for the output of another machine.
+    answers: Vec<Answer>,
+    /// Who else runs the job, if a guest runs it.
+    check: Option<Check>,
 }
 
 impl Job {
@@ -73,12 +89,27 @@ impl Job {
             sender,
             save_as,
             worker: None,
+            confirmed: false,
+            copies: false,
             failures: 0,
+            error: String::new(),
+            started: None,
             holder: None,
             guest: None,
             failed_on: Vec::new(),
             deadline: None,
+            queued: false,
+            answers: Vec::new(),
+            check: None,
         }
+    }
+
+    fn held_by_guest(&self) -> bool {
+        self.deadline.is_some() && self.guest.is_some()
+    }
+
+    fn needs(&self, object: &str) -> bool {
+        self.request.module == object || self.request.inputs.iter().any(|input| input == object)
     }
 
     fn lease_end(&self, now: Instant) -> Instant {
@@ -122,22 +153,49 @@ struct SeenWorker {
     limits: Resources,
     allow_install: bool,
     engines: Vec<Engine>,
-    guest: bool,
+    /// Its name, if it is a guest.
+    guest: Option<String>,
     at: Instant,
 }
 
-/// A job that a machine of the owner finished: its input, and the hash of its
-/// output. A guest that gets the same input must give the same output.
-struct Bait {
-    input: String,
-    hash: String,
+/// Who runs a job as well, when a guest runs it. The two outputs must be equal.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Check {
+    /// Another guest. Neither knows about the other.
+    Guest,
+    /// A machine of the owner, whose output is the right one.
+    Owner,
 }
 
-/// A bait that a guest is running. To the guest, it looks like any other job.
-struct Check {
+/// An output that waits for the output of another machine.
+struct Answer {
+    /// Name of the guest that gave it. `None` for a machine of the owner.
+    guest: Option<String>,
+    worker: String,
+    /// Hash of the output. `None` if it is in the store, or cannot be read: such an
+    /// output is equal to no other. Workers only store what does not fit in a
+    /// message, and guests cannot store, so equal outputs travel the same way.
+    hash: Option<String>,
+    stored: Stored,
+}
+
+/// The second run of a job. To the worker, it looks like any other job.
+struct Second {
+    job: String,
+    session: String,
+    guest: Option<String>,
+    /// Whether nobody needs it: an idle machine runs the job in case it ends first.
+    copy: bool,
+    started: Instant,
+    lease: Duration,
+    deadline: Instant,
+}
+
+/// The run of a guest whose job is over, because a machine of the owner gave the
+/// output. The guest goes on, and what it answers is compared with that output.
+struct Judged {
     guest: String,
-    module: String,
-    hash: String,
+    hash: Option<String>,
     lease: Duration,
     deadline: Instant,
 }
@@ -163,22 +221,46 @@ pub struct Queue {
     refusals: HashMap<(String, Kind), Refusal>,
     /// Workers by session.
     workers: HashMap<String, SeenWorker>,
-    /// Finished jobs to check guests with, by kind. Guests only get the kinds here.
-    baits: HashMap<Kind, Vec<Bait>>,
-    /// Checks that guests are running, by job.
-    checks: HashMap<String, Check>,
-    /// Sessions of the guests that got a check already.
-    checked: HashSet<String>,
+    /// Jobs that may wait for a second run, the oldest first.
+    unconfirmed: VecDeque<String>,
+    /// Second runs that workers have, by the job id that the worker knows.
+    seconds: HashMap<String, Second>,
+    /// Share of the jobs of guests that a machine of the owner runs as well.
+    owner_checks: f64,
+    /// Guests that gave a wrong output, until `caught` returns them.
+    caught: Vec<String>,
+    /// Runs of guests that go on after their job, by the job id that the worker knows.
+    judged: HashMap<String, Judged>,
+    /// Runs that nobody waits for, by the same id, and when to forget each one.
+    /// Their workers are told to stop.
+    unwanted: HashMap<String, Instant>,
+    /// How long the last jobs of each kind ran, the kind that ended last at the end.
+    durations: Vec<(Kind, Vec<Duration>)>,
     /// Why this master gives no more jobs, if that is so.
     stopped: Option<String>,
 }
 
 impl Queue {
+    /// `owner_checks` is the share of the jobs of guests that a machine of the
+    /// owner runs as well, from 0 to 1.
+    pub fn new(owner_checks: f64) -> Self {
+        Self {
+            owner_checks,
+            ..Self::default()
+        }
+    }
+
     pub fn push(&mut self, job: Job) {
         let id = job.request.job_id.clone();
         self.pending_of(Kind::of(&job.request))
             .push_back(id.clone());
-        self.jobs.insert(id, job);
+        self.jobs.insert(
+            id,
+            Job {
+                queued: true,
+                ..job
+            },
+        );
     }
 
     fn pending_of(&mut self, kind: Kind) -> &mut VecDeque<String> {
@@ -193,33 +275,39 @@ impl Queue {
     /// Whether some job waits for a worker.
     pub fn has_pending(&self) -> bool {
         let mut ids = self.pending.iter().flat_map(|(_, ids)| ids);
-        ids.any(|id| self.jobs.get(id).is_some_and(|job| !job.sender.is_closed()))
+        let waits = |job: &Job| job.queued && !job.sender.is_closed();
+        // An idle worker may also get a copy of a job that another one has.
+        let copied = |job: &Job| job.copies && job.deadline.is_some() && !job.sender.is_closed();
+        ids.any(|id| self.jobs.get(id).is_some_and(waits))
+            || (self.unconfirmed.iter()).any(|id| self.needs_second(id).is_some())
+            || self.jobs.values().any(copied)
     }
 
     /// Picks the first job that the worker can run now, and starts its lease.
     // shortcut: small jobs can keep a big one waiting forever,
     // reserve nodes for big jobs if that happens in practice.
     ///
-    /// `guest` is the name of the worker if it is a guest. Its first job, and one
-    /// in every few after that, is a check: a job that a machine of the owner
-    /// finished before, which must give the same output.
+    /// `guest` is the name of the worker if it is a guest. Another machine runs
+    /// the job of a guest as well, and the two outputs must be equal: another
+    /// guest if there is one, and a machine of the owner for a share of the jobs.
     pub fn take(
         &mut self,
         work: &WorkRequest,
         guest: Option<&str>,
         now: Instant,
     ) -> Option<JobRequest> {
-        let first = !self.checked.contains(&work.session);
-        let check = first || Uuid::new_v4().as_u128().is_multiple_of(CHECK_ONE_IN);
-        self.hand_out(work, guest, now, check)
+        let draw = (Uuid::new_v4().as_u128() % 1_000_000) as f64 / 1_000_000.0;
+        self.hand_out(work, guest, now, draw < self.owner_checks)
     }
 
+    /// `by_owner` is whether a machine of the owner runs the job as well, if the
+    /// worker is a guest and gets a new job.
     fn hand_out(
         &mut self,
         work: &WorkRequest,
         guest: Option<&str>,
         now: Instant,
-        check: bool,
+        by_owner: bool,
     ) -> Option<JobRequest> {
         if self.stopped.is_some() {
             return None;
@@ -228,7 +316,7 @@ impl Queue {
             limits: work.limits,
             allow_install: work.allow_install,
             engines: work.engines.clone(),
-            guest: guest.is_some(),
+            guest: guest.map(str::to_string),
             at: now,
         };
         self.workers.insert(work.session.clone(), seen);
@@ -238,6 +326,7 @@ impl Queue {
         for (_, ids) in &mut self.pending {
             while let Some(id) = ids.front() {
                 match self.jobs.get(id) {
+                    Some(job) if !job.queued => {}
                     Some(job) if !job.sender.is_closed() => break,
                     Some(_) => drop(self.jobs.remove(id)),
                     None => {}
@@ -246,125 +335,308 @@ impl Queue {
             }
         }
         self.pending.retain(|(_, ids)| !ids.is_empty());
-        let pending = &self.pending;
-        self.baits
-            .retain(|kind, _| pending.iter().any(|(other, _)| other == kind));
 
-        let (group, position) =
-            self.pending
-                .iter()
-                .enumerate()
-                .find_map(|(group, (kind, ids))| {
-                    if !kind.can_run_on(&work.free, work.allow_install, &work.engines)
-                        || self.refused(&work.session, kind, now)
-                        || (guest.is_some() && !self.baits.contains_key(kind))
-                    {
-                        return None;
-                    }
-                    let wanted = |id: &String| {
-                        self.jobs.get(id).is_some_and(|job| {
-                            !self.better_elsewhere(job, kind, &work.session, now)
-                        })
-                    };
-                    Some((group, ids.iter().position(wanted)?))
-                })?;
-        if let Some(guest) = guest
-            && check
-            && let Some(request) = self.check(group, position, guest, now)
-        {
-            self.checked.insert(work.session.clone());
+        // A job that a guest has already comes first: its output waits for this.
+        if let Some(request) = self.second_run(work, guest, now) {
             return Some(request);
         }
+        let found = self
+            .pending
+            .iter()
+            .enumerate()
+            .find_map(|(group, (kind, ids))| {
+                if !kind.can_run_on(&work.free, work.allow_install, &work.engines)
+                    || self.refused(&work.session, kind, now)
+                {
+                    return None;
+                }
+                let wanted = |id: &String| {
+                    self.jobs.get(id).is_some_and(|job| {
+                        job.queued
+                            && !self.better_elsewhere(job, kind, &work.session, now)
+                            && !guest.is_some_and(|guest| self.took_part(id, job, guest))
+                    })
+                };
+                Some((group, ids.iter().position(wanted)?))
+            });
+        let Some((group, position)) = found else {
+            return self.copy_run(work, guest, now);
+        };
         let id = self.pending[group].1.remove(position)?;
+        let check = match guest {
+            Some(_) if by_owner => Some(Check::Owner),
+            Some(guest) if self.other_guest(&id, guest, now) => Some(Check::Guest),
+            _ => None,
+        };
         let job = self.jobs.get_mut(&id)?;
         job.request.attempt += 1;
         job.holder = Some(work.session.clone());
         job.guest = guest.map(str::to_string);
         job.deadline = Some(job.lease_end(now));
-        Some(job.request.clone())
-    }
-
-    /// Makes a check for a guest, in place of the pending job at that position.
-    /// It differs from that job only in its input, so the guest cannot tell.
-    fn check(
-        &mut self,
-        group: usize,
-        position: usize,
-        guest: &str,
-        now: Instant,
-    ) -> Option<JobRequest> {
-        let (kind, ids) = &self.pending[group];
-        let mut request = self.jobs.get(&ids[position])?.request.clone();
-        // Each bait is used once: a guest that saw an input twice would know.
-        let bait = self.baits.get_mut(kind)?.pop()?;
-        request.job_id = Uuid::new_v4().to_string();
-        request.attempt = 1;
-        request.inputs.clear();
-        request.inline_input = Some(bait.input);
-        let lease = Duration::from_millis(request.lease_ms);
-        let check = Check {
-            guest: guest.into(),
-            module: request.module.clone(),
-            hash: bait.hash,
-            lease,
-            deadline: now + lease,
-        };
-        self.checks.insert(request.job_id.clone(), check);
+        job.started = Some(now);
+        job.queued = false;
+        // A job that came back keeps the check that it had.
+        job.check = job.check.or(check);
+        let request = job.request.clone();
+        self.wait_for_second(&id);
         Some(request)
     }
 
-    /// Keeps a job that a machine of the owner finished, to check guests with.
-    // shortcut: only jobs whose input travels inside the message become baits.
-    // Keep the input objects of the others if batches of big inputs need guests.
-    pub fn add_bait(&mut self, request: &JobRequest, output: &[u8]) {
-        let (Engine::Wasm, Some(input)) = (request.engine, &request.inline_input) else {
-            return;
-        };
-        let baits = self.baits.entry(Kind::of(request)).or_default();
-        if baits.len() == MAX_BAITS {
-            baits.remove(0);
-        }
-        baits.push(Bait {
-            input: input.clone(),
-            hash: hash(output),
-        });
+    /// Whether the guest ran or runs the job. Its second output would prove nothing.
+    fn took_part(&self, id: &str, job: &Job, guest: &str) -> bool {
+        let is_guest = |name: &Option<String>| name.as_deref() == Some(guest);
+        job.answers.iter().any(|answer| is_guest(&answer.guest))
+            || (job.deadline.is_some() && is_guest(&job.guest))
+            || (self.seconds.values()).any(|second| second.job == id && is_guest(&second.guest))
     }
 
-    /// Records the answer of a guest to a check. Returns whether the guest is
-    /// honest as far as this answer tells, or `None` if the job is not a check.
-    pub fn finish_check(&mut self, response: &JobResponse, guest: Option<&str>) -> Option<bool> {
-        let check = self.checks.get(&response.job_id)?;
-        // Another guest cannot answer in its place.
-        if guest != Some(check.guest.as_str()) {
-            return Some(true);
-        }
-        let check = self.checks.remove(&response.job_id)?;
-        // A job can fail on a machine without anyone's fault.
-        let Outcome::Success {
-            data: Some(text), ..
-        } = &response.outcome
-        else {
-            return Some(true);
+    /// Whether a guest other than `guest` is there to run the job as well.
+    fn other_guest(&self, id: &str, guest: &str, now: Instant) -> bool {
+        let Some(job) = self.jobs.get(id) else {
+            return false;
         };
-        Some(from_text(text).is_ok_and(|output| hash(&output) == check.hash))
+        let kind = Kind::of(&job.request);
+        self.workers.values().any(|worker| {
+            worker.at + WORKER_TIMEOUT > now
+                && kind.can_run_on(&worker.limits, worker.allow_install, &worker.engines)
+                && (worker.guest.as_deref())
+                    .is_some_and(|other| other != guest && !self.took_part(id, job, other))
+        })
+    }
+
+    /// Whether the job needs a second run that no worker has yet.
+    fn needs_second(&self, id: &str) -> Option<Check> {
+        let job = self.jobs.get(id)?;
+        let from_owner = |answer: &Answer| answer.guest.is_none();
+        if job.queued
+            || job.sender.is_closed()
+            || job.answers.iter().any(from_owner)
+            // A machine of the owner runs it, and its output will be the right one.
+            || (job.deadline.is_some() && job.guest.is_none())
+            || self.seconds.values().any(|second| second.job == id)
+        {
+            return None;
+        }
+        let guests = job.answers.len() + usize::from(job.held_by_guest());
+        match job.check? {
+            Check::Guest if guests != 1 => None,
+            check => Some(check),
+        }
+    }
+
+    /// Puts the job in the line for a second run, if it needs one.
+    fn wait_for_second(&mut self, id: &str) {
+        let waits = self.unconfirmed.iter().any(|other| other == id);
+        if !waits && self.needs_second(id).is_some() {
+            self.unconfirmed.push_back(id.into());
+        }
+    }
+
+    /// Gives the worker the second run of a job that a guest has or had.
+    fn second_run(
+        &mut self,
+        work: &WorkRequest,
+        guest: Option<&str>,
+        now: Instant,
+    ) -> Option<JobRequest> {
+        let waiting = std::mem::take(&mut self.unconfirmed);
+        self.unconfirmed = (waiting.into_iter())
+            .filter(|id| self.needs_second(id).is_some())
+            .collect();
+        let fits = |id: &String| {
+            let job = &self.jobs[id];
+            let kind = Kind::of(&job.request);
+            kind.can_run_on(&work.free, work.allow_install, &work.engines)
+                && !self.refused(&work.session, &kind, now)
+                && match (self.needs_second(id), guest) {
+                    (Some(Check::Owner), None) => true,
+                    (Some(Check::Guest), Some(guest)) => !self.took_part(id, job, guest),
+                    _ => false,
+                }
+        };
+        let position = self.unconfirmed.iter().position(fits)?;
+        let id = self.unconfirmed.remove(position)?;
+        self.start_second(id, work, guest, now, false)
+    }
+
+    /// Gives an idle machine of the owner a job that another worker has, the one
+    /// that started first. The output that comes first counts. A guest gets no
+    /// copy, since what it gives alone may be wrong.
+    fn copy_run(
+        &mut self,
+        work: &WorkRequest,
+        guest: Option<&str>,
+        now: Instant,
+    ) -> Option<JobRequest> {
+        if guest.is_some() {
+            return None;
+        }
+        let fits = |(id, job): &(&String, &Job)| {
+            let kind = Kind::of(&job.request);
+            let age = job
+                .started
+                .map(|started| now.saturating_duration_since(started));
+            job.copies
+                && job.deadline.is_some()
+                && !job.sender.is_closed()
+                // Never on the machine that has it, or where it failed.
+                && job.holder.as_deref() != Some(&work.session)
+                && !job.failed_on.contains(&work.session)
+                && !self.seconds.values().any(|second| second.job == **id)
+                && kind.can_run_on(&work.free, work.allow_install, &work.engines)
+                && !self.refused(&work.session, &kind, now)
+                && age.is_some_and(|age| self.late(&kind, age))
+        };
+        let jobs = self.jobs.iter().filter(fits);
+        let (id, _) = jobs.min_by_key(|(_, job)| job.started)?;
+        self.start_second(id.clone(), work, None, now, true)
+    }
+
+    /// Whether a job that has run for `age` is later than most jobs of its kind.
+    /// Any job is, while none of its kind has ended.
+    fn late(&self, kind: &Kind, age: Duration) -> bool {
+        let times = self.durations.iter().find(|(other, _)| other == kind);
+        times.is_none_or(|(_, times)| {
+            let mut times = times.clone();
+            times.sort();
+            age >= times[times.len() / 2]
+        })
+    }
+
+    /// Records how long a job of the kind ran.
+    fn timed(&mut self, kind: Kind, time: Duration) {
+        let position = self.durations.iter().position(|(other, _)| *other == kind);
+        let (kind, mut times) = match position {
+            Some(position) => self.durations.remove(position),
+            None => (kind, Vec::new()),
+        };
+        times.push(time);
+        if times.len() > TIMES_KEPT {
+            times.remove(0);
+        }
+        self.durations.push((kind, times));
+        if self.durations.len() > KINDS_TIMED {
+            self.durations.remove(0);
+        }
+    }
+
+    fn start_second(
+        &mut self,
+        id: String,
+        work: &WorkRequest,
+        guest: Option<&str>,
+        now: Instant,
+        copy: bool,
+    ) -> Option<JobRequest> {
+        let mut request = self.jobs.get(&id)?.request.clone();
+        // An id of its own, so that the two runs do not answer for each other.
+        request.job_id = Uuid::new_v4().to_string();
+        request.attempt = 1;
+        let lease = Duration::from_millis(request.lease_ms);
+        let second = Second {
+            job: id,
+            session: work.session.clone(),
+            guest: guest.map(str::to_string),
+            copy,
+            started: now,
+            lease,
+            deadline: now + lease,
+        };
+        self.seconds.insert(request.job_id.clone(), second);
+        Some(request)
+    }
+
+    /// Ends the job, and says what becomes of the workers that still run it. One
+    /// that nobody waits for is told to stop. A guest goes on if `right` is the
+    /// output of a machine of the owner, so that its own output is compared.
+    fn end(&mut self, id: &str, right: Option<&Answer>) -> Option<Job> {
+        let job = self.jobs.remove(id)?;
+        let lease = Duration::from_millis(job.request.lease_ms);
+        let first =
+            (job.deadline).map(|deadline| (id.to_string(), job.guest.clone(), lease, deadline));
+        let is_second = |(_, second): &(&String, &Second)| second.job == id;
+        let ids: Vec<String> = (self.seconds.iter().filter(is_second))
+            .map(|(run, _)| run.clone())
+            .collect();
+        let seconds = ids.into_iter().filter_map(|run| {
+            let second = self.seconds.remove(&run)?;
+            Some((run, second.guest, second.lease, second.deadline))
+        });
+        let runs: Vec<_> = first.into_iter().chain(seconds).collect();
+        for (run, guest, lease, deadline) in runs {
+            match (guest, right) {
+                (Some(guest), Some(right)) if right.guest.is_none() => {
+                    let hash = right.hash.clone();
+                    let judged = Judged {
+                        guest,
+                        hash,
+                        lease,
+                        deadline,
+                    };
+                    self.judged.insert(run, judged);
+                }
+                _ => drop(self.unwanted.insert(run, deadline)),
+            }
+        }
+        Some(job)
+    }
+
+    /// Ends the job if its outputs say enough: a machine of the owner is right,
+    /// and so are two guests that agree. Guests that are wrong go to `caught`.
+    fn settle(&mut self, id: &str) -> Option<Finished> {
+        let job = self.jobs.get(id)?;
+        let hashes: Vec<_> = job.answers.iter().map(|answer| &answer.hash).collect();
+        let from_owner = job.answers.iter().position(|answer| answer.guest.is_none());
+        let chosen = match (from_owner, job.check, &hashes[..]) {
+            (Some(position), _, _) => position,
+            (None, None, [_, ..]) => 0,
+            (None, Some(Check::Guest), [Some(first), Some(second), ..]) if first == second => 0,
+            (None, Some(Check::Guest), [_, _, ..]) => {
+                // The guests disagree, so a machine of the owner says who is right.
+                self.jobs.get_mut(id)?.check = Some(Check::Owner);
+                self.wait_for_second(id);
+                return None;
+            }
+            _ => return None,
+        };
+        let answer = self.jobs.get_mut(id)?.answers.swap_remove(chosen);
+        let mut job = self.end(id, Some(&answer))?;
+        let wrong = |other: &&Answer| other.hash.is_none() || other.hash != answer.hash;
+        if answer.guest.is_none() {
+            let wrong = job.answers.iter().filter(wrong);
+            self.caught
+                .extend(wrong.filter_map(|other| other.guest.clone()));
+        }
+        job.confirmed = answer.guest.is_none() || job.check.is_some();
+        job.worker = Some(answer.worker);
+        Some((job, Ok(answer.stored)))
+    }
+
+    /// Guests that gave an output different from the one of a machine of the
+    /// owner, since the last call.
+    pub fn caught(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.caught)
     }
 
     /// Whether the guest has a job that needs the object.
     pub fn guest_reads(&self, guest: &str, object: &str) -> bool {
-        let of_jobs = self.jobs.values().any(|job| {
-            job.guest.as_deref() == Some(guest)
-                && job.deadline.is_some()
-                && (job.request.module == object || job.request.inputs.iter().any(|i| i == object))
-        });
-        let mut checks = self.checks.values();
-        of_jobs || checks.any(|check| check.guest == guest && check.module == object)
+        let is_guest = |name: &Option<String>| name.as_deref() == Some(guest);
+        let first = |job: &Job| job.deadline.is_some() && is_guest(&job.guest);
+        let needs = |id: &String| self.jobs.get(id).is_some_and(|job| job.needs(object));
+        self.jobs
+            .values()
+            .any(|job| first(job) && job.needs(object))
+            || (self.seconds.values()).any(|second| is_guest(&second.guest) && needs(&second.job))
     }
 
     /// Ends every job with an error, and gives no more jobs.
     pub fn stop(&mut self, error: &str) -> Vec<Finished> {
         self.stopped = Some(error.into());
         self.pending.clear();
-        self.checks.clear();
+        self.unconfirmed.clear();
+        self.seconds.clear();
+        self.judged.clear();
+        self.unwanted.clear();
         let jobs = self.jobs.drain();
         jobs.map(|(_, job)| (job, Err(error.into()))).collect()
     }
@@ -398,23 +670,23 @@ impl Queue {
         self.workers
             .retain(|_, worker| worker.at + WORKER_TIMEOUT > now);
         self.refusals.retain(|_, refusal| refusal.until > now);
-        let workers = &self.workers;
-        self.checked.retain(|session| workers.contains_key(session));
 
         let stuck = self.pending.iter().filter(|(kind, _)| {
             !self.workers.iter().any(|(session, worker)| {
                 kind.can_run_on(&worker.limits, worker.allow_install, &worker.engines)
                     && !self.refused(session, kind, now)
-                    && (!worker.guest || self.baits.contains_key(kind))
             })
         });
         let waiting = |ids: &VecDeque<String>| {
             let jobs = ids.iter().filter_map(|id| self.jobs.get(id));
-            jobs.filter(|job| !job.sender.is_closed()).count()
+            jobs.filter(|job| job.queued && !job.sender.is_closed())
+                .count()
         };
         let stuck: Vec<_> = stuck.map(|(kind, ids)| (kind, waiting(ids))).collect();
         let count: usize = stuck.iter().map(|(_, count)| count).sum();
-        let (kind, _) = stuck.iter().find(|(_, count)| *count > 0)?;
+        let Some((kind, _)) = stuck.iter().find(|(_, count)| *count > 0) else {
+            return self.waiting_for_owner(now);
+        };
         let Resources {
             threads,
             ram_mb,
@@ -432,9 +704,6 @@ impl Queue {
         if kind.engine == Engine::Wasm {
             text += " and the wasm engine";
         }
-        if self.workers.values().any(|worker| worker.guest) {
-            text += ". Guests only get the kind of job that a machine of yours has finished";
-        }
         let refusal = self.refusals.iter().find(|((_, other), _)| other == *kind);
         if let Some((_, refusal)) = refusal {
             text += &format!(". Refused by {}", refusal.message);
@@ -442,12 +711,43 @@ impl Queue {
         Some(text)
     }
 
+    /// Says that jobs of guests wait for a machine of the owner that is not there.
+    fn waiting_for_owner(&self, now: Instant) -> Option<String> {
+        let mine = |kind: &Kind| {
+            self.workers.iter().any(|(session, worker)| {
+                worker.guest.is_none()
+                    && kind.can_run_on(&worker.limits, worker.allow_install, &worker.engines)
+                    && !self.refused(session, kind, now)
+            })
+        };
+        let waits = |id: &&String| {
+            let kind = self.jobs.get(*id).map(|job| Kind::of(&job.request));
+            self.needs_second(id) == Some(Check::Owner) && kind.is_some_and(|kind| !mine(&kind))
+        };
+        let count = self.unconfirmed.iter().filter(waits).count();
+        let text = "jobs that guests ran wait for a machine of yours to run them as well, and \
+                    none that is connected can. Start a worker, or connect with check_guests=0";
+        (count > 0).then(|| format!("{count} {text}"))
+    }
+
     /// Keeps the lease of a job that a worker is running. Returns whether the job
     /// is still wanted from that worker, or `None` if it belongs to another master.
     pub fn renew(&mut self, heartbeat: &Heartbeat, now: Instant) -> Option<bool> {
-        if let Some(check) = self.checks.get_mut(&heartbeat.job_id) {
-            check.deadline = now + check.lease;
+        if self.unwanted.contains_key(&heartbeat.job_id) {
+            return Some(false);
+        }
+        if let Some(judged) = self.judged.get_mut(&heartbeat.job_id) {
+            judged.deadline = now + judged.lease;
             return Some(true);
+        }
+        if let Some(second) = self.seconds.get_mut(&heartbeat.job_id) {
+            let wanted = |job: &Job| !job.sender.is_closed();
+            if self.jobs.get(&second.job).is_some_and(wanted) {
+                second.deadline = now + second.lease;
+                return Some(true);
+            }
+            self.seconds.remove(&heartbeat.job_id);
+            return Some(false);
         }
         let job = self.jobs.get_mut(&heartbeat.job_id)?;
         if job.sender.is_closed() {
@@ -462,9 +762,12 @@ impl Queue {
         Some(wanted)
     }
 
-    /// Whether the job belongs to this master and is not over.
+    /// Whether the job, or the run, belongs to this master and is not forgotten.
     pub fn has(&self, job_id: &str) -> bool {
-        self.jobs.contains_key(job_id) || self.checks.contains_key(job_id)
+        self.jobs.contains_key(job_id)
+            || self.seconds.contains_key(job_id)
+            || self.judged.contains_key(job_id)
+            || self.unwanted.contains_key(job_id)
     }
 
     /// Records a response. Returns the job if it is over.
@@ -477,8 +780,65 @@ impl Queue {
         guest: Option<&str>,
         now: Instant,
     ) -> Option<Finished> {
+        if self.unwanted.contains_key(&response.job_id) {
+            return None;
+        }
+        if let Some(judged) = self.judged.get(&response.job_id) {
+            // Nobody else can answer in its place.
+            if guest == Some(judged.guest.as_str()) {
+                self.judge(response);
+            }
+            return None;
+        }
+        let second = self.seconds.get(&response.job_id);
+        let id = second
+            .map_or(&response.job_id, |second| &second.job)
+            .clone();
+        let over = match second {
+            Some(second) if second.guest.as_deref() != guest => return None,
+            Some(_) => self.finish_second(response, now),
+            None => self.finish_first(response, guest, now),
+        };
+        over.or_else(|| self.after(&id))
+    }
+
+    /// Compares what a guest answers with the output of a machine of the owner,
+    /// which ended the job before. A run that fails proves nothing.
+    fn judge(&mut self, response: JobResponse) {
+        let Some(judged) = self.judged.remove(&response.job_id) else {
+            return;
+        };
+        if let Outcome::Success {
+            data: Some(text), ..
+        } = response.outcome
+        {
+            let given = from_text(&text).ok().map(|output| hash(&output));
+            if given.is_none() || given != judged.hash {
+                self.caught.push(judged.guest);
+            }
+        }
+    }
+
+    /// What follows a change in the runs of a job. Returns the job if it is over.
+    fn after(&mut self, id: &str) -> Option<Finished> {
+        let left = |job: &Job| job.deadline.is_none() && !job.queued && job.answers.is_empty();
+        let runs = self.seconds.values().any(|second| second.job == id);
+        // The job failed where it ran first, and the other run gave no output either.
+        if !runs && self.jobs.get(id).is_some_and(left) {
+            return self.retry(id);
+        }
+        self.wait_for_second(id);
+        self.settle(id)
+    }
+
+    fn finish_first(
+        &mut self,
+        response: JobResponse,
+        guest: Option<&str>,
+        now: Instant,
+    ) -> Option<Finished> {
         // Unknown jobs are duplicates or belong to another master.
-        let job = self.jobs.get(&response.job_id)?;
+        let job = self.jobs.get_mut(&response.job_id)?;
         if guest.is_some() && job.guest.as_deref() != guest {
             return None;
         }
@@ -489,22 +849,35 @@ impl Queue {
             }
             // Good from any attempt, even one that was considered lost.
             Outcome::Success { output, data } => {
-                let mut job = self.jobs.remove(&response.job_id)?;
-                job.worker = Some(response.worker);
-                let stored = data.map_or(Stored::Object(output), Stored::Inline);
-                Some((job, Ok(stored)))
+                let current = job.request.attempt == response.attempt;
+                let time =
+                    (job.started.filter(|_| current && job.deadline.is_some())).map(|started| {
+                        (
+                            Kind::of(&job.request),
+                            now.saturating_duration_since(started),
+                        )
+                    });
+                // The job is over for this worker, unless another one has it by now.
+                if current || guest.is_some() {
+                    job.deadline = None;
+                }
+                let guest = guest.map(str::to_string);
+                job.answers
+                    .push(Answer::new(guest, response.worker, output, data));
+                if let Some((kind, time)) = time {
+                    self.timed(kind, time);
+                }
+                None
             }
             Outcome::Failed { reason, error } => {
                 if job.request.attempt != response.attempt || job.deadline.is_none() {
                     return None;
                 }
                 let error = format!("{reason:?}: {error}");
-                // These would happen again on any node.
-                if matches!(
-                    reason,
-                    FailReason::ResourceLimitExceeded | FailReason::Timeout
-                ) {
-                    let job = self.jobs.remove(&response.job_id)?;
+                // More memory than the job declared is too much on any node. A slow
+                // node, however, may run out of time where a fast one would not.
+                if reason == FailReason::ResourceLimitExceeded {
+                    let job = self.end(&response.job_id, None)?;
                     return Some((job, Err(format!("failed: {error}"))));
                 }
                 self.fail(&response.job_id, error)
@@ -525,38 +898,135 @@ impl Queue {
         }
     }
 
-    /// Takes jobs back from workers that went silent. Returns those that are over.
-    pub fn expire(&mut self, now: Instant) -> Vec<Finished> {
-        self.checks.retain(|_, check| check.deadline > now);
-        let lost: Vec<String> = self
-            .jobs
-            .iter()
-            .filter(|(_, job)| job.deadline.is_some_and(|deadline| deadline <= now))
-            .map(|(id, _)| id.clone())
-            .collect();
-        lost.iter()
-            .filter_map(|id| self.fail(id, "the worker stopped responding".into()))
-            .collect()
+    /// Records the response to a second run. Returns the job if it is over.
+    fn finish_second(&mut self, response: JobResponse, now: Instant) -> Option<Finished> {
+        let second = self.seconds.remove(&response.job_id)?;
+        let job = self.jobs.get_mut(&second.job)?;
+        let error = match response.outcome {
+            Outcome::Success { data: None, .. } if second.guest.is_some() => {
+                "a guest must send the output inside the message".into()
+            }
+            Outcome::Success { output, data } => {
+                let kind = Kind::of(&job.request);
+                job.answers
+                    .push(Answer::new(second.guest, response.worker, output, data));
+                self.timed(kind, now.saturating_duration_since(second.started));
+                return None;
+            }
+            Outcome::Failed { reason, error } => format!("{reason:?}: {error}"),
+            Outcome::Rejected { error, transient } => {
+                let refusal = Refusal {
+                    until: now + if transient { RETRY_TIME } else { REFUSAL_TIME },
+                    message: format!("{}: {error}", response.worker),
+                };
+                let key = (second.session, Kind::of(&job.request));
+                self.refusals.insert(key, refusal);
+                return None;
+            }
+        };
+        job.failed_on.push(second.session);
+        // Nobody needed a copy, so the job loses no attempt with it.
+        if second.copy {
+            return None;
+        }
+        // Another worker gets the second run, a limited number of times.
+        job.failures += 1;
+        job.error = error;
+        if job.failures < MAX_ATTEMPTS {
+            return None;
+        }
+        self.give_up(&second.job)
     }
 
+    /// Takes jobs back from workers that went silent. Returns those that are over.
+    pub fn expire(&mut self, now: Instant) -> Vec<Finished> {
+        self.judged.retain(|_, judged| judged.deadline > now);
+        self.unwanted.retain(|_, until| *until > now);
+        let mut changed: Vec<String> = Vec::new();
+        self.seconds.retain(|_, second| {
+            let lost = second.deadline <= now;
+            changed.extend(lost.then(|| second.job.clone()));
+            !lost
+        });
+        let lost = |job: &&Job| job.deadline.is_some_and(|deadline| deadline <= now);
+        let lost = self.jobs.values().filter(lost);
+        let lost: Vec<String> = lost.map(|job| job.request.job_id.clone()).collect();
+        let error = || "the worker stopped responding".into();
+        let mut over: Vec<_> = (lost.iter())
+            .filter_map(|id| self.fail(id, error()))
+            .collect();
+        changed.extend(lost);
+
+        // A guest whose pair left is like a guest alone: one output is enough.
+        for id in self.unconfirmed.clone() {
+            let alone = |guest: &Option<String>| {
+                (guest.as_deref()).is_none_or(|guest| !self.other_guest(&id, guest, now))
+            };
+            let waits = self.needs_second(&id) == Some(Check::Guest);
+            let guests = self.jobs.get(&id).map(|job| {
+                let answered = job.answers.iter().map(|answer| &answer.guest);
+                answered.chain([&job.guest]).all(alone)
+            });
+            if let (true, Some(true), Some(job)) = (waits, guests, self.jobs.get_mut(&id)) {
+                job.check = None;
+                changed.push(id);
+            }
+        }
+        for id in changed {
+            over.extend(self.after(&id));
+        }
+        over
+    }
+
+    /// Counts a failure of the job where it ran first.
     fn fail(&mut self, id: &str, error: String) -> Option<Finished> {
+        let is_mine = |second: &Second| second.job == id && second.guest.is_none();
+        let runs = self.seconds.values().any(is_mine);
         let job = self.jobs.get_mut(id)?;
         job.failures += 1;
         job.failed_on.extend(job.holder.clone());
-        if job.failures < MAX_ATTEMPTS {
+        job.error = error;
+        // A machine of the owner runs the job as well, and may still give the output.
+        if runs {
+            job.deadline = None;
+            return None;
+        }
+        self.retry(id)
+    }
+
+    /// Puts the job back in line, or ends it after its last attempt.
+    fn retry(&mut self, id: &str) -> Option<Finished> {
+        if self.jobs.get(id)?.failures < MAX_ATTEMPTS {
             self.put_back(id);
             return None;
         }
-        let job = self.jobs.remove(id)?;
-        let error = format!("failed {MAX_ATTEMPTS} times, last error: {error}");
+        self.give_up(id)
+    }
+
+    fn give_up(&mut self, id: &str) -> Option<Finished> {
+        let job = self.end(id, None)?;
+        let error = format!("failed {MAX_ATTEMPTS} times, last error: {}", job.error);
         Some((job, Err(error)))
     }
 
     fn put_back(&mut self, id: &str) {
         if let Some(job) = self.jobs.get_mut(id) {
             job.deadline = None;
+            job.queued = true;
             let kind = Kind::of(&job.request);
             self.pending_of(kind).push_front(id.into());
+        }
+    }
+}
+
+impl Answer {
+    fn new(guest: Option<String>, worker: String, output: String, data: Option<String>) -> Self {
+        let read = |text: &String| from_text(text).ok().map(|output| hash(&output));
+        Self {
+            guest,
+            worker,
+            hash: data.as_ref().and_then(read),
+            stored: data.map_or(Stored::Object(output), Stored::Inline),
         }
     }
 }
@@ -635,6 +1105,48 @@ mod tests {
             reason: FailReason::Exception,
             error: "boom".into(),
         }
+    }
+
+    fn response_of(session: &str, job_id: &str, attempt: u32, outcome: Outcome) -> JobResponse {
+        JobResponse {
+            job_id: job_id.into(),
+            attempt,
+            worker: session.into(),
+            session: session.into(),
+            outcome,
+        }
+    }
+
+    fn beat(job_id: &str) -> Heartbeat {
+        Heartbeat {
+            job_id: job_id.into(),
+            attempt: 1,
+        }
+    }
+
+    /// Jobs "a", "b" and "c", which idle machines may run as well. The input of
+    /// each one is its name.
+    fn queue_with_copies(count: usize) -> (Queue, mpsc::UnboundedReceiver<Delivery>) {
+        let (mut queue, receiver) = queue_with_job();
+        let first = queue.jobs.remove("a").unwrap();
+        queue.pending.clear();
+        for (index, id) in ["a", "b", "c"].into_iter().take(count).enumerate() {
+            let mut request = first.request.clone();
+            request.job_id = id.into();
+            request.inline_input = Some(id.into());
+            let mut job = Job::new(request, index, first.sender.clone(), None);
+            job.copies = true;
+            queue.push(job);
+        }
+        (queue, receiver)
+    }
+
+    /// Asks for work, and says which job the worker got a copy of.
+    fn copy_for(queue: &mut Queue, session: &str, now: Instant) -> Option<(String, String)> {
+        let request = queue.take(&worker(session, NEEDED), None, now)?;
+        assert!(!queue.jobs.contains_key(&request.job_id) && queue.has(&request.job_id));
+        assert_eq!(request.attempt, 1);
+        Some((request.job_id, request.inline_input.unwrap()))
     }
 
     #[test]
@@ -801,21 +1313,46 @@ mod tests {
         assert!(queue.take(&node, None, now).is_some());
     }
 
-    #[test]
-    fn exceeding_the_declared_resources_or_time_is_final() {
-        for reason in [FailReason::ResourceLimitExceeded, FailReason::Timeout] {
-            let (mut queue, _receiver) = queue_with_job();
-            queue.take(&worker("first", NEEDED), None, Instant::now());
-            let outcome = Outcome::Failed {
-                reason,
-                error: String::new(),
-            };
-            assert!(
-                queue
-                    .finish(response(1, outcome), None, Instant::now())
-                    .is_some()
-            );
+    fn failed(reason: FailReason) -> Outcome {
+        Outcome::Failed {
+            reason,
+            error: String::new(),
         }
+    }
+
+    #[test]
+    fn exceeding_the_declared_memory_is_final() {
+        let (mut queue, _receiver) = queue_with_job();
+        let now = Instant::now();
+        queue.take(&worker("first", NEEDED), None, now);
+        let outcome = failed(FailReason::ResourceLimitExceeded);
+        let (_, result) = queue.finish(response(1, outcome), None, now).unwrap();
+        assert!(result.unwrap_err().contains("ResourceLimitExceeded"));
+    }
+
+    #[test]
+    fn job_that_runs_out_of_time_goes_to_a_machine_that_has_not_tried_it() {
+        let (mut queue, _receiver) = queue_with_job();
+        let now = Instant::now();
+        let (first, second) = (worker("first", NEEDED), worker("second", NEEDED));
+        // The second worker is busy, but it is there.
+        let mut busy = worker("second", NEEDED);
+        busy.free = Resources::default();
+        queue.take(&busy, None, now);
+
+        queue.take(&first, None, now);
+        let timeout = || failed(FailReason::Timeout);
+        assert!(queue.finish(response(1, timeout()), None, now).is_none());
+        assert!(queue.take(&first, None, now).is_none());
+        assert_eq!(queue.take(&second, None, now).unwrap().attempt, 2);
+
+        // A job that is too long for every machine gives up like any other.
+        let from_second = response_of("second", "a", 2, timeout());
+        assert!(queue.finish(from_second, None, now).is_none());
+        assert_eq!(queue.take(&first, None, now).unwrap().attempt, 3);
+        let (_, result) = queue.finish(response(3, timeout()), None, now).unwrap();
+        let error = result.unwrap_err();
+        assert!(error.contains("failed 3 times") && error.contains("Timeout"));
     }
 
     #[test]
@@ -941,13 +1478,8 @@ mod tests {
         assert!(result.unwrap_err().contains("boom"));
     }
 
-    /// Two jobs for a guest and a machine of the owner, which both run them.
-    fn queue_for_guests() -> (
-        Queue,
-        WorkRequest,
-        WorkRequest,
-        mpsc::UnboundedReceiver<Delivery>,
-    ) {
+    /// Two jobs, a machine of the owner and two guests, which can all run them.
+    fn queue_for_guests() -> (Queue, [WorkRequest; 3], mpsc::UnboundedReceiver<Delivery>) {
         let (sender, receiver) = mpsc::unbounded_channel();
         let mut queue = Queue::default();
         for id in ["a", "b"] {
@@ -966,11 +1498,15 @@ mod tests {
             };
             queue.push(Job::new(request, 0, sender.clone(), None));
         }
-        let mut mine = worker("mine", NEEDED);
-        mine.engines = vec![Engine::Wasm];
-        let mut guest = worker("bob 1", NEEDED);
-        guest.engines = vec![Engine::Wasm];
-        (queue, mine, guest, receiver)
+        let wasm = |session| WorkRequest {
+            engines: vec![Engine::Wasm],
+            ..worker(session, NEEDED)
+        };
+        (
+            queue,
+            [wasm("mine"), wasm("bob 1"), wasm("eve 1")],
+            receiver,
+        )
     }
 
     fn answer(job_id: &str, output: &[u8]) -> JobResponse {
@@ -984,98 +1520,405 @@ mod tests {
         }
     }
 
-    /// A machine of the owner runs the first job, which becomes a bait.
-    fn finish_first_job(queue: &mut Queue, mine: &WorkRequest, now: Instant) {
-        let first = queue.take(mine, None, now).unwrap();
-        let (job, _) = queue.finish(answer("a", b"right"), None, now).unwrap();
-        assert!(job.guest.is_none());
-        queue.add_bait(&first, b"right");
+    fn output(finished: Option<Finished>) -> (Job, Vec<u8>) {
+        let (job, Ok(Stored::Inline(text))) = finished.unwrap() else {
+            panic!("the job has no output inside the message");
+        };
+        (job, from_text(&text).unwrap())
+    }
+
+    /// The guest shows up, with no room for a job.
+    fn arrive(queue: &mut Queue, guest: &WorkRequest, name: &str, now: Instant) {
+        let busy = WorkRequest {
+            free: Resources::default(),
+            engines: guest.engines.clone(),
+            ..worker(&guest.session, NEEDED)
+        };
+        assert!(queue.hand_out(&busy, Some(name), now, false).is_none());
     }
 
     #[test]
-    fn guest_waits_for_a_job_that_a_machine_of_the_owner_finished() {
-        let (mut queue, mine, guest, _receiver) = queue_for_guests();
+    fn guest_alone_runs_most_jobs_alone() {
+        let (mut queue, [mine, bob, _], _receiver) = queue_for_guests();
         let now = Instant::now();
-        assert!(queue.hand_out(&guest, Some("bob"), now, false).is_none());
-        assert!(queue.stuck(now).unwrap().contains("Guests only get"));
+        let job = queue.hand_out(&bob, Some("bob"), now, false).unwrap();
+        assert_eq!((job.job_id.as_str(), job.attempt), ("a", 1));
+        // Nobody runs it as well, so the others get the next job.
+        let next = queue.hand_out(&mine, None, now, false).unwrap();
+        assert_eq!(next.job_id, "b");
 
-        finish_first_job(&mut queue, &mine, now);
-        let job = queue.hand_out(&guest, Some("bob"), now, false).unwrap();
-        assert_eq!(job.job_id, "b");
+        let (job, output) = output(queue.finish(answer("a", b"any"), Some("bob"), now));
+        assert_eq!(output, b"any");
+        assert!(!job.confirmed && queue.caught().is_empty());
+        let (job, _) = output_of_mine(&mut queue, "b", now);
+        assert!(job.confirmed);
+    }
+
+    fn output_of_mine(queue: &mut Queue, job_id: &str, now: Instant) -> (Job, Vec<u8>) {
+        output(queue.finish(answer(job_id, b"right"), None, now))
     }
 
     #[test]
-    fn check_looks_like_a_job_and_catches_a_wrong_output() {
-        let (mut queue, mine, guest, _receiver) = queue_for_guests();
+    fn machine_of_the_owner_runs_a_share_of_the_jobs_of_a_guest() {
+        let (mut queue, [mine, bob, eve], _receiver) = queue_for_guests();
         let now = Instant::now();
-        finish_first_job(&mut queue, &mine, now);
-
-        let check = queue.hand_out(&guest, Some("bob"), now, true).unwrap();
-        assert!(check.job_id != "a" && check.job_id != "b");
-        assert_eq!(check.inline_input.as_deref(), Some("input of a"));
-        assert_eq!((check.attempt, check.module.as_str()), (1, "module"));
-        // The job that the guest did not get is still there for the others.
-        assert!(queue.has(&check.job_id) && queue.guest_reads("bob", "module"));
+        queue.hand_out(&bob, Some("bob"), now, true).unwrap();
+        assert!(queue.stuck(now).unwrap().contains("machine of yours"));
+        // The second run is not for guests. To the worker, it is a job like any other.
+        let other = queue.hand_out(&eve, Some("eve"), now, false).unwrap();
+        assert_eq!(other.job_id, "b");
+        let second = queue.hand_out(&mine, None, now, false).unwrap();
+        assert!(second.job_id != "a" && second.job_id != "b" && queue.has(&second.job_id));
+        assert_eq!(second.inline_input.as_deref(), Some("input of a"));
+        assert_eq!((second.attempt, second.module.as_str()), (1, "module"));
         let heartbeat = Heartbeat {
-            job_id: check.job_id.clone(),
+            job_id: second.job_id.clone(),
             attempt: 1,
         };
         assert_eq!(queue.renew(&heartbeat, now), Some(true));
 
-        // Nobody else can answer for the guest, and a failure proves nothing.
-        let right = answer(&check.job_id, b"right");
-        assert_eq!(queue.finish_check(&right, Some("eve")), Some(true));
-        assert_eq!(queue.finish_check(&right, Some("bob")), Some(true));
-        assert_eq!(queue.finish_check(&right, Some("bob")), None);
-        assert!(!queue.guest_reads("bob", "module"));
-
-        // Each bait is used once, so the next check waits for another one.
-        let job = queue.hand_out(&guest, Some("bob"), now, true).unwrap();
-        assert_eq!(job.job_id, "b");
+        // The output of the guest waits for the other one, which is the one that counts.
+        assert!(
+            queue
+                .finish(answer("a", b"right"), Some("bob"), now)
+                .is_none()
+        );
+        assert!(queue.has("a"));
+        let (job, output) = output_of_mine(&mut queue, &second.job_id, now);
+        assert_eq!(output, b"right");
+        assert!(job.confirmed && queue.caught().is_empty() && !queue.has(&second.job_id));
     }
 
     #[test]
-    fn wrong_output_of_a_check_is_caught() {
-        let (mut queue, mine, guest, _receiver) = queue_for_guests();
-        let now = Instant::now();
-        finish_first_job(&mut queue, &mine, now);
-        let check = queue.hand_out(&guest, Some("bob"), now, true).unwrap();
-        let wrong = answer(&check.job_id, b"wrong");
-        assert_eq!(queue.finish_check(&wrong, Some("bob")), Some(false));
+    fn wrong_output_of_a_guest_is_caught_whoever_answers_first() {
+        for guest_first in [true, false] {
+            let (mut queue, [mine, bob, _], _receiver) = queue_for_guests();
+            let now = Instant::now();
+            queue.hand_out(&bob, Some("bob"), now, true).unwrap();
+            let second = queue.hand_out(&mine, None, now, false).unwrap();
+            let wrong = answer("a", b"wrong");
+            let right = answer(&second.job_id, b"right");
+            let finished = if guest_first {
+                assert!(queue.finish(wrong, Some("bob"), now).is_none());
+                queue.finish(right, None, now)
+            } else {
+                // The output of the owner does not wait for the guest, which goes on.
+                let finished = queue.finish(right, None, now);
+                assert!(queue.caught().is_empty() && queue.has("a"));
+                assert_eq!(queue.renew(&beat("a"), now), Some(true));
+                // Nobody else can answer in its place.
+                assert!(queue.finish(answer("a", b"x"), Some("eve"), now).is_none());
+                assert!(queue.caught().is_empty());
+                assert!(queue.finish(wrong, Some("bob"), now).is_none());
+                finished
+            };
+            let (job, output) = output(finished);
+            assert_eq!(output, b"right");
+            assert!(job.confirmed && !queue.has("a"));
+            assert_eq!(queue.caught(), ["bob"]);
+            assert!(queue.caught().is_empty());
 
-        // After that, the master ends its jobs and gives no more.
-        let stopped = queue.stop("stopped");
-        assert_eq!(stopped.len(), 1);
-        assert!(stopped[0].1.as_ref().is_err_and(|error| error == "stopped"));
-        assert_eq!(queue.stopped(), Some("stopped"));
-        assert!(queue.take(&mine, None, now).is_none());
+            // After that, the master ends its jobs and gives no more.
+            let stopped = queue.stop("stopped");
+            assert_eq!(stopped.len(), 1);
+            assert!(stopped[0].1.as_ref().is_err_and(|error| error == "stopped"));
+            assert_eq!(queue.stopped(), Some("stopped"));
+            assert!(queue.take(&mine, None, now).is_none());
+        }
+    }
+
+    #[test]
+    fn guest_that_is_right_or_silent_after_the_owner_is_not_caught() {
+        let (mut queue, [mine, bob, _], _receiver) = queue_for_guests();
+        let now = Instant::now();
+        for job_id in ["a", "b"] {
+            queue.hand_out(&bob, Some("bob"), now, true).unwrap();
+            let second = queue.hand_out(&mine, None, now, false).unwrap();
+            output_of_mine(&mut queue, &second.job_id, now);
+            assert!(queue.has(job_id));
+        }
+        assert!(
+            queue
+                .finish(answer("a", b"right"), Some("bob"), now)
+                .is_none()
+        );
+        // The guest never answers for the other job, which is then forgotten.
+        assert!(queue.expire(now + LEASE).is_empty());
+        assert!(!queue.has("a") && !queue.has("b") && queue.caught().is_empty());
+    }
+
+    #[test]
+    fn two_guests_run_the_jobs_of_each_other() {
+        let (mut queue, [mine, bob, eve], _receiver) = queue_for_guests();
+        let now = Instant::now();
+        arrive(&mut queue, &eve, "eve", now);
+        let first = queue.hand_out(&bob, Some("bob"), now, false).unwrap();
+        // Its own job would prove nothing, and the machines of the owner have more to do.
+        let next = queue.hand_out(&bob, Some("bob"), now, false).unwrap();
+        assert_eq!((first.job_id.as_str(), next.job_id.as_str()), ("a", "b"));
+        assert!(queue.hand_out(&mine, None, now, false).is_none());
+        let second = queue.hand_out(&eve, Some("eve"), now, false).unwrap();
+        assert_eq!(second.inline_input.as_deref(), Some("input of a"));
+        assert!(queue.guest_reads("eve", "module") && second.job_id != "a");
+
+        // Two guests that agree are right.
+        assert!(
+            queue
+                .finish(answer("a", b"right"), Some("bob"), now)
+                .is_none()
+        );
+        let from_eve = answer(&second.job_id, b"right");
+        let (job, _) = output(queue.finish(from_eve, Some("eve"), now));
+        assert!(job.confirmed && queue.caught().is_empty());
+
+        // When they disagree, a machine of the owner says who is right.
+        let second = queue.hand_out(&eve, Some("eve"), now, false).unwrap();
+        assert_eq!(second.inline_input.as_deref(), Some("input of b"));
+        assert!(
+            queue
+                .finish(answer("b", b"right"), Some("bob"), now)
+                .is_none()
+        );
+        let from_eve = answer(&second.job_id, b"wrong");
+        assert!(queue.finish(from_eve, Some("eve"), now).is_none());
+        assert!(queue.hand_out(&eve, Some("eve"), now, false).is_none());
+        let third = queue.hand_out(&mine, None, now, false).unwrap();
+        let (job, output) = output_of_mine(&mut queue, &third.job_id, now);
+        assert_eq!(output, b"right");
+        assert!(job.confirmed);
+        assert_eq!(queue.caught(), ["eve"]);
+    }
+
+    #[test]
+    fn guest_whose_pair_left_is_like_a_guest_alone() {
+        let (mut queue, [_, bob, eve], _receiver) = queue_for_guests();
+        let now = Instant::now();
+        arrive(&mut queue, &eve, "eve", now);
+        queue.hand_out(&bob, Some("bob"), now, false).unwrap();
+        assert!(
+            queue
+                .finish(answer("a", b"any"), Some("bob"), now)
+                .is_none()
+        );
+        assert!(queue.expire(now).is_empty());
+        let over = queue.expire(now + WORKER_TIMEOUT);
+        assert_eq!(over.len(), 1);
+        assert!(!over[0].0.confirmed);
+    }
+
+    #[test]
+    fn lost_second_run_goes_to_another_worker() {
+        let (mut queue, [mine, bob, _], _receiver) = queue_for_guests();
+        let now = Instant::now();
+        queue.hand_out(&bob, Some("bob"), now, true).unwrap();
+        let second = queue.hand_out(&mine, None, now, false).unwrap();
+        let failed = JobResponse {
+            job_id: second.job_id.clone(),
+            ..response(1, failure())
+        };
+        assert!(queue.finish(failed, None, now).is_none());
+        let again = queue.hand_out(&mine, None, now, false).unwrap();
+        assert_eq!(again.inline_input.as_deref(), Some("input of a"));
+        assert!(queue.expire(now + LEASE).is_empty());
+        let third = queue.hand_out(&mine, None, now + LEASE, false).unwrap();
+        assert_eq!(third.inline_input.as_deref(), Some("input of a"));
+        assert!(!queue.has(&again.job_id));
     }
 
     #[test]
     fn guest_answers_only_for_its_jobs_and_inside_the_message() {
-        let (mut queue, mine, guest, _receiver) = queue_for_guests();
+        let (mut queue, [mine, bob, _], _receiver) = queue_for_guests();
         let now = Instant::now();
-        finish_first_job(&mut queue, &mine, now);
-        let job = queue.hand_out(&guest, Some("bob"), now, false).unwrap();
+        let job = queue.hand_out(&bob, Some("bob"), now, false).unwrap();
         assert!(queue.guest_reads("bob", "module") && !queue.guest_reads("eve", "module"));
 
-        let from_eve = queue.finish(answer("b", b"forged"), Some("eve"), now);
-        assert!(from_eve.is_none() && queue.has("b"));
+        let from_eve = queue.finish(answer("a", b"forged"), Some("eve"), now);
+        assert!(from_eve.is_none() && queue.has("a"));
         // Only the machines of the owner may put outputs in the store.
-        let in_store = JobResponse {
-            job_id: "b".into(),
-            ..response(job.attempt, success())
-        };
+        let in_store = response(job.attempt, success());
         assert!(queue.finish(in_store, Some("bob"), now).is_none());
         let again = queue.hand_out(&mine, None, now, false).unwrap();
-        assert_eq!((again.job_id.as_str(), again.attempt), ("b", 2));
+        assert_eq!((again.job_id.as_str(), again.attempt), ("a", 2));
         // The job went to another machine, so the guest no longer answers for it.
         assert!(
             queue
-                .finish(answer("b", b"late"), Some("bob"), now)
+                .finish(answer("a", b"late"), Some("bob"), now)
                 .is_none()
         );
-        let (job, _) = queue.finish(answer("b", b"right"), None, now).unwrap();
+        let (job, _) = output_of_mine(&mut queue, "a", now);
         assert_eq!(job.worker.as_deref(), Some("first"));
+    }
+
+    #[test]
+    fn idle_machine_runs_the_jobs_that_others_have_the_oldest_first() {
+        let (mut queue, _receiver) = queue_with_copies(3);
+        let now = Instant::now();
+        let second = Duration::from_secs(1);
+        let slow = worker("slow", NEEDED);
+        assert_eq!(queue.take(&slow, None, now + second).unwrap().job_id, "a");
+        assert_eq!(queue.take(&slow, None, now).unwrap().job_id, "b");
+        // A job that nobody has comes before a copy.
+        let fast = worker("fast", NEEDED);
+        assert_eq!(queue.take(&fast, None, now).unwrap().job_id, "c");
+
+        // To the worker, a copy is a job like any other, with an id of its own.
+        let (_, first) = copy_for(&mut queue, "fast", now + second).unwrap();
+        let (_, next) = copy_for(&mut queue, "fast", now + second).unwrap();
+        assert_eq!((first.as_str(), next.as_str()), ("b", "a"));
+        // Each job has one copy, and never on the machine that has the job.
+        assert!(copy_for(&mut queue, "fast", now + second).is_none());
+        assert!(copy_for(&mut queue, "other", now + second).unwrap().1 == "c");
+        assert!(copy_for(&mut queue, "other", now + second).is_none());
+        assert!(queue.take(&slow, None, now + second).is_none());
+    }
+
+    #[test]
+    fn copies_are_only_for_machines_of_the_owner_and_batches_that_want_them() {
+        let (mut queue, _receiver) = queue_with_copies(1);
+        let now = Instant::now();
+        queue.take(&worker("first", NEEDED), None, now);
+        // What a guest gives alone may be wrong.
+        let guest = worker("bob 1", NEEDED);
+        assert!(queue.hand_out(&guest, Some("bob"), now, false).is_none());
+        // The master keeps listening to workers while a job can be copied.
+        assert!(queue.has_pending());
+        assert!(copy_for(&mut queue, "second", now).is_some());
+
+        let (mut queue, _receiver) = queue_with_job();
+        queue.take(&worker("first", NEEDED), None, now);
+        assert!(!queue.has_pending());
+        assert!(queue.take(&worker("second", NEEDED), None, now).is_none());
+    }
+
+    #[test]
+    fn first_output_counts_and_the_other_worker_is_told_to_stop() {
+        for copy_first in [true, false] {
+            let (mut queue, _receiver) = queue_with_copies(1);
+            let now = Instant::now();
+            queue.take(&worker("slow", NEEDED), None, now);
+            let (copy, _) = copy_for(&mut queue, "fast", now).unwrap();
+            assert_eq!(queue.renew(&beat(&copy), now), Some(true));
+            let (winner, loser) = match copy_first {
+                true => (("fast", copy.as_str()), ("slow", "a")),
+                false => (("slow", "a"), ("fast", copy.as_str())),
+            };
+            let won = response_of(winner.0, winner.1, 1, success());
+            let (job, _) = queue.finish(won, None, now).unwrap();
+            assert_eq!(job.worker.as_deref(), Some(winner.0));
+            assert!(job.confirmed);
+
+            // The other one hears it at its next heartbeat, and its output is not used.
+            assert_eq!(queue.renew(&beat(loser.1), now), Some(false));
+            let late = response_of(loser.0, loser.1, 1, success());
+            assert!(queue.has(loser.1) && queue.finish(late, None, now).is_none());
+            // Later, the run is forgotten, like the job of another master.
+            assert!(queue.expire(now + LEASE).is_empty());
+            assert_eq!(queue.renew(&beat(loser.1), now + LEASE), None);
+        }
+    }
+
+    #[test]
+    fn failed_copy_costs_no_attempt_and_does_not_return_to_that_machine() {
+        let (mut queue, _receiver) = queue_with_copies(1);
+        let now = Instant::now();
+        queue.take(&worker("slow", NEEDED), None, now);
+        let (copy, _) = copy_for(&mut queue, "fast", now).unwrap();
+        let broken = response_of("fast", &copy, 1, failure());
+        assert!(queue.finish(broken, None, now).is_none());
+        assert_eq!(queue.jobs["a"].failures, 0);
+        assert!(copy_for(&mut queue, "fast", now).is_none());
+
+        // A copy whose worker went silent goes to another machine as well.
+        let (lost, _) = copy_for(&mut queue, "other", now).unwrap();
+        assert_eq!(queue.renew(&beat("a"), now + LEASE / 2), Some(true));
+        assert!(queue.expire(now + LEASE).is_empty());
+        assert!(!queue.has(&lost) && queue.jobs["a"].failures == 0);
+        assert!(copy_for(&mut queue, "third", now + LEASE).is_some());
+    }
+
+    #[test]
+    fn copy_waits_until_the_job_is_later_than_most_of_its_kind() {
+        let (mut queue, _receiver) = queue_with_copies(2);
+        let now = Instant::now();
+        let seconds = Duration::from_secs;
+        queue.take(&worker("fast", NEEDED), None, now);
+        queue.take(&worker("slow", NEEDED), None, now + seconds(8));
+        // Until a job of the kind ends, nobody knows how long they take.
+        let done = response_of("fast", "a", 1, success());
+        assert!(queue.finish(done, None, now + seconds(10)).is_some());
+
+        assert!(copy_for(&mut queue, "fast", now + seconds(10)).is_none());
+        assert!(copy_for(&mut queue, "fast", now + seconds(17)).is_none());
+        let (_, copied) = copy_for(&mut queue, "fast", now + seconds(18)).unwrap();
+        assert_eq!(copied, "b");
+    }
+
+    #[test]
+    fn job_that_fails_where_it_ran_first_waits_for_its_copy() {
+        let (mut queue, _receiver) = queue_with_copies(1);
+        let now = Instant::now();
+        queue.take(&worker("slow", NEEDED), None, now);
+        let (copy, _) = copy_for(&mut queue, "fast", now).unwrap();
+        let timeout = response_of("slow", "a", 1, failed(FailReason::Timeout));
+        assert!(queue.finish(timeout, None, now).is_none());
+        // The slow machine stops, and nobody else gets the job meanwhile.
+        assert_eq!(queue.renew(&beat("a"), now), Some(false));
+        assert!(queue.take(&worker("other", NEEDED), None, now).is_none());
+        let done = response_of("fast", &copy, 1, success());
+        let (job, _) = queue.finish(done, None, now).unwrap();
+        assert_eq!(job.worker.as_deref(), Some("fast"));
+    }
+
+    #[test]
+    fn job_goes_back_in_line_when_its_copy_gives_no_output_either() {
+        for last_attempt in [false, true] {
+            let (mut queue, _receiver) = queue_with_copies(1);
+            let now = Instant::now();
+            queue.take(&worker("slow", NEEDED), None, now);
+            let (copy, _) = copy_for(&mut queue, "fast", now).unwrap();
+            if last_attempt {
+                queue.jobs.get_mut("a").unwrap().failures = MAX_ATTEMPTS - 1;
+            }
+            let timeout = response_of("slow", "a", 1, failed(FailReason::Timeout));
+            assert!(queue.finish(timeout, None, now).is_none());
+            let broken = response_of("fast", &copy, 1, failure());
+            let over = queue.finish(broken, None, now);
+            if last_attempt {
+                let error = over.unwrap().1.unwrap_err();
+                assert!(error.contains("failed 3 times") && error.contains("Timeout"));
+            } else {
+                assert!(over.is_none());
+                let again = queue.take(&worker("other", NEEDED), None, now).unwrap();
+                assert_eq!((again.job_id.as_str(), again.attempt), ("a", 2));
+            }
+        }
+    }
+
+    #[test]
+    fn copy_of_the_job_of_a_guest_checks_the_guest_if_it_ends_first() {
+        for copy_first in [true, false] {
+            let (mut queue, [mine, bob, _], _receiver) = queue_for_guests();
+            let now = Instant::now();
+            queue.jobs.get_mut("a").unwrap().copies = true;
+            // Nobody has to run this job as well.
+            queue.hand_out(&bob, Some("bob"), now, false).unwrap();
+            assert_eq!(queue.hand_out(&mine, None, now, false).unwrap().job_id, "b");
+            let copy = queue.hand_out(&mine, None, now, false).unwrap();
+            assert_eq!(copy.inline_input.as_deref(), Some("input of a"));
+            let from_guest = answer("a", b"wrong");
+            if copy_first {
+                let (job, output) = output_of_mine(&mut queue, &copy.job_id, now);
+                assert!(job.confirmed && output == b"right");
+                assert_eq!(queue.renew(&beat("a"), now), Some(true));
+                assert!(queue.finish(from_guest, Some("bob"), now).is_none());
+                assert_eq!(queue.caught(), ["bob"]);
+            } else {
+                // A copy never makes a job take longer: the guest was first.
+                let (job, output) = output(queue.finish(from_guest, Some("bob"), now));
+                assert!(!job.confirmed && output == b"wrong");
+                assert_eq!(queue.renew(&beat(&copy.job_id), now), Some(false));
+                assert!(queue.caught().is_empty());
+            }
+        }
     }
 }
