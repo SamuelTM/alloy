@@ -4,6 +4,6 @@ build-backend = "maturin"
 
 [project]
 name = "alloy"
-version = "0.6.0"
+version = "0.6.1"
 license = "MIT"
 requires-python = ">=3.10"
