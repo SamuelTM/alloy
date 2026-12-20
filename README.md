@@ -307,7 +307,8 @@ the same script again and it continues from where it stopped.
 **Do not wait for a slow machine.** When a machine of yours has nothing to do, it
 runs a job that another machine still has, starting with the oldest. The output
 that comes first counts, and the other machine then stops that job. Once some jobs
-of the batch have ended, only those that run longer than most of them are copied.
+of the batch have ended, only a job that has run one and a half times as long as
+most of them is copied.
 Jobs that must not run twice at the same time, like those that write to a shared
 folder, need `copies=False`:
 

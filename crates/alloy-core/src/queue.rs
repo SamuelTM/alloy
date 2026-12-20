@@ -492,14 +492,16 @@ impl Queue {
         self.start_second(id.clone(), work, None, now, true)
     }
 
-    /// Whether a job that has run for `age` is later than most jobs of its kind.
-    /// Any job is, while none of its kind has ended.
+    /// Whether a job that has run for `age` takes one and a half times as long as
+    /// most jobs of its kind. Any job is, while none of its kind has ended.
     fn late(&self, kind: &Kind, age: Duration) -> bool {
         let times = self.durations.iter().find(|(other, _)| other == kind);
         times.is_none_or(|(_, times)| {
             let mut times = times.clone();
             times.sort();
-            age >= times[times.len() / 2]
+            // Jobs that start together end close together. A copy made when most
+            // have ended would start a moment before its job ends.
+            age >= times[times.len() / 2] * 3 / 2
         })
     }
 
@@ -1837,7 +1839,7 @@ mod tests {
     }
 
     #[test]
-    fn copy_waits_until_the_job_is_later_than_most_of_its_kind() {
+    fn copy_waits_until_the_job_takes_one_and_a_half_times_as_long_as_most_of_its_kind() {
         let (mut queue, _receiver) = queue_with_copies(2);
         let now = Instant::now();
         let seconds = Duration::from_secs;
@@ -1848,8 +1850,8 @@ mod tests {
         assert!(queue.finish(done, None, now + seconds(10)).is_some());
 
         assert!(copy_for(&mut queue, "fast", now + seconds(10)).is_none());
-        assert!(copy_for(&mut queue, "fast", now + seconds(17)).is_none());
-        let (_, copied) = copy_for(&mut queue, "fast", now + seconds(18)).unwrap();
+        assert!(copy_for(&mut queue, "fast", now + seconds(22)).is_none());
+        let (_, copied) = copy_for(&mut queue, "fast", now + seconds(23)).unwrap();
         assert_eq!(copied, "b");
     }
 
