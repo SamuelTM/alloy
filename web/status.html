@@ -1,0 +1,253 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>alloy status</title>
+<!-- No icon, so that the browser does not ask the server for one. -->
+<link rel="icon" href="data:,">
+<style>
+  :root {
+    --line: light-dark(#d9dce1, #353a42);
+    --soft: light-dark(#5b626d, #a0a8b4);
+    --used: light-dark(#2b63c6, #7aa5f5);
+    --rest: light-dark(#e6e9ee, #2a2f37);
+    --good: light-dark(#1d7a3e, #63c886);
+    --bad: light-dark(#b3261e, #f28b82);
+    --warn: light-dark(#8a5a00, #e6b450);
+  }
+  body { font: 15px/1.5 system-ui, sans-serif; max-width: 80rem; margin: 0 auto; padding: 1.25rem; }
+  header { display: flex; flex-wrap: wrap; align-items: baseline; gap: .25rem 1rem; }
+  h1 { font-size: 1.4rem; margin: 0; }
+  h2 { font-size: 1.05rem; margin: 2rem 0 .5rem; }
+  p { margin: .25rem 0; }
+  dl { display: flex; flex-wrap: wrap; gap: .75rem 2.5rem; margin: 1.25rem 0 0; }
+  dt { color: var(--soft); font-size: .85rem; }
+  dd { margin: 0; font-size: 1.5rem; font-weight: 600; font-variant-numeric: tabular-nums; }
+  .scroll { overflow-x: auto; }
+  table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; }
+  th { text-align: left; font-weight: 500; font-size: .85rem; color: var(--soft); white-space: nowrap; }
+  th, td { padding: .4rem 1rem .4rem 0; border-bottom: 1px solid var(--line); vertical-align: top; }
+  .number { text-align: right; }
+  .nowrap { white-space: nowrap; }
+  .soft { color: var(--soft); }
+  .good { color: var(--good); }
+  .bad { color: var(--bad); }
+  .warn { color: var(--warn); }
+  tr.gone { opacity: .55; }
+  meter { display: block; width: 7rem; height: .4rem; margin-top: .2rem; border: 0; border-radius: .2rem; background: var(--rest); overflow: hidden; }
+  meter::-webkit-meter-inner-element { display: block; }
+  meter::-webkit-meter-bar { height: .4rem; border: 0; border-radius: .2rem; background: var(--rest); }
+  meter::-webkit-meter-optimum-value { background: var(--used); }
+  meter::-moz-meter-bar { background: var(--used); }
+  code { font-size: .85rem; }
+  .detail { overflow-wrap: anywhere; white-space: pre-wrap; max-height: 6rem; overflow-y: auto; }
+</style>
+</head>
+<body>
+<header>
+  <h1>alloy status</h1>
+  <p id="state" role="status">Connecting</p>
+</header>
+
+<dl>
+  <div><dt>Workers online</dt><dd id="online">0</dd></div>
+  <div><dt>Threads in use</dt><dd id="threads">0 of 0</dd></div>
+  <div><dt>Jobs running</dt><dd id="running">0</dd></div>
+  <div><dt>Done in the last hour</dt><dd id="done">0</dd></div>
+</dl>
+
+<h2>Workers</h2>
+<div class="scroll"><table>
+  <thead><tr>
+    <th>Name</th><th>Threads in use</th><th>Memory reserved</th><th>Runs</th>
+    <th class="number">Last hour</th><th class="number">Done</th><th class="number">Average time</th>
+    <th class="number">Failed</th><th class="number">Rejected</th><th class="number">Stopped</th>
+    <th class="number">Lost</th><th>Last contact</th>
+  </tr></thead>
+  <tbody id="workers"></tbody>
+</table></div>
+<p class="soft">Stopped: the master no longer wanted the job, for example because a copy ended first. Lost: the worker went silent, or never got the job.</p>
+
+<h2>Running jobs</h2>
+<div class="scroll"><table>
+  <thead><tr>
+    <th>Job</th><th>Worker</th><th class="number">Running for</th><th class="number">Time limit</th>
+    <th class="number">Attempt</th><th>Needs</th><th>Batch</th>
+  </tr></thead>
+  <tbody id="runs"></tbody>
+</table></div>
+
+<h2>Latest ended jobs</h2>
+<div class="scroll"><table>
+  <thead><tr>
+    <th>Ended</th><th>Batch</th><th>Job</th><th>Worker</th><th>Result</th><th class="number">Ran for</th><th>Detail</th>
+  </tr></thead>
+  <tbody id="ends"></tbody>
+</table></div>
+
+<h2>Banned guests</h2>
+<p id="banned">None</p>
+
+<p class="soft">Everything here was seen since the status program started. Jobs that wait inside a master are not shown, because masters do not tell.</p>
+
+<script>
+const REFRESH = 1000;
+/** A master renews the jobs that run every 10 seconds, by default. */
+const MASTER_WAIT = 25;
+const field = (id) => document.getElementById(id);
+
+function time(seconds) {
+  if (seconds === null || seconds === undefined) return "unknown";
+  if (seconds < 60) return `${seconds < 10 ? seconds.toFixed(1) : Math.round(seconds)}s`;
+  const minutes = Math.floor(seconds / 60);
+  if (minutes < 60) return `${minutes}m ${String(Math.floor(seconds % 60)).padStart(2, "0")}s`;
+  return `${Math.floor(minutes / 60)}h ${String(minutes % 60).padStart(2, "0")}m`;
+}
+const size = (mb) => (mb >= 1024 ? `${(mb / 1024).toFixed(1)} GB` : `${mb} MB`);
+
+/** Names and errors come from other machines, so they only get in as text. */
+function cell(content, kind = "") {
+  const cell = document.createElement("td");
+  cell.className = kind;
+  cell.append(...[content].flat());
+  return cell;
+}
+function text(content, kind = "", tag = "div") {
+  const element = document.createElement(tag);
+  element.className = kind;
+  element.textContent = content;
+  return element;
+}
+const short = (id) => {
+  const code = text(id.slice(0, 8), "", "code");
+  code.title = id;
+  return code;
+};
+function used(limits, free, name, format) {
+  const taken = Math.max(limits[name] - free[name], 0);
+  const meter = document.createElement("meter");
+  meter.max = limits[name] || 1;
+  meter.value = taken;
+  return cell([text(`${format(taken)} of ${format(limits[name])}`), meter], "nowrap");
+}
+const count = (number, kind) => cell(String(number), `number ${number ? kind : "soft"}`);
+
+/** `rows` are lists of cells. Rows only change when needed, so that text stays selected. */
+function fill(id, rows, empty) {
+  const table = field(id);
+  if (!rows.length) {
+    const nothing = cell(empty, "soft");
+    nothing.colSpan = 20;
+    rows = [[nothing]];
+  }
+  const lines = rows.map((cells) => {
+    const line = document.createElement("tr");
+    line.className = cells.kind ?? "";
+    line.append(...cells);
+    return line;
+  });
+  lines.forEach((line, at) => {
+    const old = table.rows[at];
+    if (!old) table.append(line);
+    else if (!old.isEqualNode(line)) old.replaceWith(line);
+  });
+  while (table.rows.length > lines.length) table.lastElementChild.remove();
+}
+
+function showWorker(worker) {
+  const { limits, free } = worker;
+  const notes = [];
+  if (worker.guest) notes.push(text(`guest ${worker.guest}`, "soft"));
+  if (!worker.same_protocol) notes.push(text("another version of alloy, gets no jobs", "warn"));
+  const engines = worker.engines.map((engine) => (engine === "native" ? "Python" : "WebAssembly"));
+  if (limits.vram_mb) engines.push(`GPU ${size(limits.vram_mb)}`);
+  if (worker.allow_install) engines.push("installs packages");
+  const cells = [
+    cell([text(worker.name, "nowrap"), ...notes]),
+    used(limits, free, "threads", String),
+    used(limits, free, "ram_mb", size),
+    cell(engines.join(", ")),
+    cell(String(worker.done_last_hour), "number"),
+    cell(String(worker.done), "number"),
+    cell(worker.average === null ? "" : time(worker.average), "number nowrap"),
+    count(worker.failed, "bad"),
+    count(worker.rejected, "bad"),
+    count(worker.stopped, ""),
+    count(worker.lost, "warn"),
+    worker.online ? cell("online", "good nowrap") : cell(`${time(worker.seen)} ago`, "nowrap"),
+  ];
+  cells.kind = worker.online ? "" : "gone";
+  return cells;
+}
+
+const showBatch = ({ batch }) => (batch ? cell(short(batch)) : cell("unknown", "soft"));
+
+function showRun(run) {
+  const { resources: needs } = run;
+  // The time limit counts from when the worker starts the job, a bit later.
+  const late = run.timeout && run.seconds > run.timeout * 0.9;
+  return [
+    cell(short(run.job)),
+    run.worker ? cell(run.worker) : cell("unknown, it got the job earlier", "soft"),
+    cell(time(run.seconds), `number nowrap ${late ? "warn" : ""}`),
+    cell(time(run.timeout), "number nowrap"),
+    cell(String(run.attempt), `number ${run.attempt > 1 ? "warn" : ""}`),
+    cell(needs ? `${needs.threads} thread${needs.threads === 1 ? "" : "s"}, ${size(needs.ram_mb)}${needs.vram_mb ? `, GPU ${size(needs.vram_mb)}` : ""}` : "unknown", "nowrap"),
+    showBatch(run),
+  ];
+}
+
+const KINDS = { done: "good", failed: "bad", rejected: "bad", lost: "warn" };
+const showEnd = (end) => [
+  cell(new Date(end.at * 1000).toLocaleTimeString(), "nowrap"),
+  showBatch(end),
+  cell(short(end.job)),
+  end.worker ? cell(end.worker) : cell("unknown", "soft"),
+  cell(end.status, KINDS[end.status]),
+  cell(time(end.seconds), "number nowrap"),
+  cell(text(end.detail, "detail")),
+];
+
+function show(state) {
+  const { workers, runs } = state;
+  // The order must not change while the page is open.
+  workers.sort((a, b) => b.online - a.online || a.name.localeCompare(b.name) || a.session.localeCompare(b.session));
+  runs.sort((a, b) => (b.seconds ?? Infinity) - (a.seconds ?? Infinity) || a.job.localeCompare(b.job));
+  const online = workers.filter((worker) => worker.online);
+  const sum = (list, value) => list.reduce((total, item) => total + value(item), 0);
+  const threads = sum(online, ({ limits }) => limits.threads);
+
+  const master = state.master !== null && state.master < MASTER_WAIT;
+  const [message, kind] = !state.connected
+    ? ["The server of the cluster does not answer", "bad"]
+    : master
+      ? ["A master has jobs", "good"]
+      : ["No master has jobs right now", "soft"];
+  field("state").textContent = message;
+  field("state").className = kind;
+
+  field("online").textContent = online.length;
+  field("threads").textContent = `${threads - sum(online, ({ free }) => free.threads)} of ${threads}`;
+  field("running").textContent = runs.length;
+  field("done").textContent = sum(workers, (worker) => worker.done_last_hour);
+  field("banned").textContent = state.banned.join(", ") || "None";
+  fill("workers", workers.map(showWorker), "No worker has asked for a job yet");
+  fill("runs", runs.map(showRun), "No job is running");
+  fill("ends", state.ends.map(showEnd), "No job has ended yet");
+}
+
+async function refresh() {
+  try {
+    show(await (await fetch("/state")).json());
+  } catch {
+    field("state").textContent = "The status program stopped. These numbers are old";
+    field("state").className = "bad";
+  }
+  setTimeout(refresh, REFRESH);
+}
+refresh();
+</script>
+</body>
+</html>

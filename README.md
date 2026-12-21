@@ -253,6 +253,28 @@ or from a service like the one above:
 nats-server --config cluster/server/nats.conf
 ```
 
+## See what the cluster is doing
+
+On the main computer, next to the server, run:
+
+```bash
+./target/release/alloy-status
+```
+
+Then open `https://192.168.0.10:8444`, with the address of that computer. The page
+shows the workers and what each one gives, the jobs that run, how the latest jobs
+ended, and the banned guests. It uses the key in `cluster/master` and the
+certificate in `cluster/server`, so a device needs `ca.pem` here too, as in
+[Add a phone](#add-a-phone-or-any-browser).
+
+Anyone in your network can open the page, and there is no password. It shows the
+names of the workers and the errors of the jobs, but no keys, inputs or outputs, and
+nothing in it changes the cluster. Do not open that port to the internet.
+
+It learns everything from the messages of the cluster. So it knows nothing from
+before it started, and does not show the jobs that wait for a worker. Run only one
+at a time: with two, idle workers take up to 10 seconds to notice a new batch.
+
 ## Good to know
 
 **Say what each job needs.** `threads`, `ram_mb` and `disk_mb` decide which

@@ -5,18 +5,10 @@
 //! certificate is the one of the NATS server, so a device that trusts one trusts
 //! the other.
 
-use std::path::PathBuf;
-use std::sync::Arc;
-use std::time::Duration;
+use std::path::Path;
 
-use alloy_core::log::log;
-use anyhow::{Context, Result};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{TcpListener, TcpStream};
-use tokio_rustls::TlsAcceptor;
-use tokio_rustls::rustls::ServerConfig;
-use tokio_rustls::rustls::pki_types::pem::PemObject;
-use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use alloy_core::https::serve;
+use anyhow::Result;
 
 const SCRIPT: &str = "text/javascript";
 /// The whole page, by path.
@@ -44,9 +36,6 @@ const FILES: [(&str, &str, &[u8]); 5] = [
     ),
 ];
 
-const REQUEST_WAIT: Duration = Duration::from_secs(10);
-const MAX_REQUEST_BYTES: u64 = 16 * 1024;
-
 #[tokio::main]
 async fn main() -> Result<()> {
     let mut arguments = std::env::args().skip(1);
@@ -61,59 +50,7 @@ async fn main() -> Result<()> {
         );
         std::process::exit(2);
     }
-    let folder = PathBuf::from(folder);
-    let certificate = folder.join("server.pem");
-    let read = || format!("could not read {}", certificate.display());
-    let certificates = CertificateDer::pem_file_iter(&certificate)
-        .with_context(read)?
-        .collect::<Result<Vec<_>, _>>()
-        .with_context(read)?;
-    let key = folder.join("server-key.pem");
-    let key = PrivateKeyDer::from_pem_file(&key)
-        .with_context(|| format!("could not read {}", key.display()))?;
-    // The provider that replaces this one needs a C compiler wherever alloy is
-    // built. This is also the one that the NATS client uses.
-    #[allow(deprecated)]
-    let provider = tokio_rustls::rustls::crypto::ring::default_provider();
-    let config = ServerConfig::builder_with_provider(Arc::new(provider))
-        .with_safe_default_protocol_versions()?
-        .with_no_client_auth()
-        .with_single_cert(certificates, key)?;
-    let acceptor = TlsAcceptor::from(Arc::new(config));
-
-    let listener = TcpListener::bind(&address).await;
-    let listener = listener.with_context(|| format!("could not listen on {address}"))?;
-    let port = listener.local_addr()?.port();
-    log(format!(
-        "the worker page is at https://THIS-MACHINE:{port}, with the name or address that \
-         alloy-setup got"
-    ));
-    loop {
-        let (stream, _) = listener.accept().await?;
-        let acceptor = acceptor.clone();
-        tokio::spawn(async move {
-            // Browsers open connections that they do not use, so errors are not news.
-            let _ = tokio::time::timeout(REQUEST_WAIT, answer(acceptor, stream)).await;
-        });
-    }
-}
-
-/// Answers one request, and closes the connection.
-async fn answer(acceptor: TlsAcceptor, stream: TcpStream) -> Result<()> {
-    let stream = acceptor.accept(stream).await?;
-    let mut stream = BufReader::new(stream.take(MAX_REQUEST_BYTES));
-    let mut request = String::new();
-    stream.read_line(&mut request).await?;
-    // Closing before the browser sent everything would cut the answer short.
-    let mut header = String::new();
-    while stream.read_line(&mut header).await? > 2 {
-        header.clear();
-    }
-    let path = request.split(' ').nth(1).unwrap_or_default();
-    let mut stream = stream.into_inner().into_inner();
-    stream.write_all(&respond(path)).await?;
-    stream.shutdown().await?;
-    Ok(())
+    serve(Path::new(&folder), &address, "worker", respond).await
 }
 
 fn respond(path: &str) -> Vec<u8> {

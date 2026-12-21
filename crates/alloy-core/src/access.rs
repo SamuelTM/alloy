@@ -25,6 +25,15 @@ pub struct Access {
 /// With `keep_trying`, a server that cannot be reached is not an error: the
 /// connection is made when the server shows up.
 pub async fn connect(folder: &Path, keep_trying: bool) -> Result<Client> {
+    connect_with(folder, keep_trying, |options| options).await
+}
+
+/// Like `connect`, for a program that needs other options too.
+pub async fn connect_with(
+    folder: &Path,
+    keep_trying: bool,
+    change: impl FnOnce(ConnectOptions) -> ConnectOptions,
+) -> Result<Client> {
     let path = folder.join(ACCESS_FILE);
     let text = std::fs::read_to_string(&path).with_context(|| {
         format!(
@@ -35,7 +44,7 @@ pub async fn connect(folder: &Path, keep_trying: bool) -> Result<Client> {
     let access: Access =
         toml::from_str(&text).with_context(|| format!("invalid file {}", path.display()))?;
     let last = Arc::new(Mutex::new(None));
-    let mut options = ConnectOptions::with_nkey(access.key);
+    let mut options = change(ConnectOptions::with_nkey(access.key));
     if keep_trying {
         options = options.retry_on_initial_connect();
     }
