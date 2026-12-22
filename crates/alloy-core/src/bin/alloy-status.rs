@@ -61,6 +61,20 @@ struct Tally {
     recent: VecDeque<Instant>,
 }
 
+impl Tally {
+    fn add(&mut self, other: Tally) {
+        self.done += other.done;
+        self.failed += other.failed;
+        self.rejected += other.rejected;
+        self.stopped += other.stopped;
+        self.lost += other.lost;
+        self.time += other.time;
+        self.timed += other.timed;
+        self.recent.extend(other.recent);
+        self.recent.make_contiguous().sort();
+    }
+}
+
 struct Worker {
     name: String,
     guest: Option<String>,
@@ -216,20 +230,8 @@ impl Watch {
 
     fn meet(&mut self, request: WorkRequest, guest: Option<&str>, now: Instant) {
         let session = request.session;
-        let tally = match self.workers.remove(&session) {
-            Some(worker) => worker.tally,
-            // A worker that started again goes on with its numbers.
-            None => {
-                let before = self.workers.iter().find(|(_, worker)| {
-                    worker.name == request.worker
-                        && worker.guest.as_deref() == guest
-                        && worker.seen + WORKER_TIMEOUT < now
-                });
-                let before = before.map(|(session, _)| session.clone());
-                let before = before.and_then(|session| self.workers.remove(&session));
-                before.map(|worker| worker.tally).unwrap_or_default()
-            }
-        };
+        let before = self.workers.remove(&session);
+        let tally = before.map(|worker| worker.tally).unwrap_or_default();
         let worker = Worker {
             name: request.worker,
             guest: guest.map(str::to_string),
@@ -338,10 +340,37 @@ impl Watch {
             let why = "the worker stopped responding, or never got the job";
             self.end(id, None, "lost", why.into(), now);
         }
+        self.join_sessions(now);
         for worker in self.workers.values_mut() {
             let recent = &mut worker.tally.recent;
             while recent.front().is_some_and(|at| *at + HOUR < now) {
                 recent.pop_front();
+            }
+        }
+    }
+
+    /// A worker that started again has a new session, and goes on with the numbers
+    /// of the old one. That one stays until its last jobs are over.
+    fn join_sessions(&mut self, now: Instant) {
+        let online = |worker: &Worker| worker.seen + WORKER_TIMEOUT > now;
+        let has_jobs = |session: &String| {
+            let mut runs = self.runs.values();
+            runs.any(|run| run.session.as_ref() == Some(session))
+        };
+        let gone = self.workers.iter();
+        let gone = gone.filter(|(session, worker)| !online(worker) && !has_jobs(session));
+        let gone: Vec<String> = gone.map(|(session, _)| session.clone()).collect();
+        for session in gone {
+            let old = &self.workers[&session];
+            let same = |new: &Worker| new.name == old.name && new.guest == old.guest;
+            let new = self.workers.iter();
+            let mut new = new.filter(|(_, new)| online(new) && same(new));
+            let Some(new) = new.next().map(|(session, _)| session.clone()) else {
+                continue;
+            };
+            let old = self.workers.remove(&session);
+            if let (Some(old), Some(new)) = (old, self.workers.get_mut(&new)) {
+                new.tally.add(old.tally);
             }
         }
     }
@@ -662,13 +691,24 @@ mod tests {
         let (mut watch, now) = (Watch::default(), Instant::now());
         ask(&mut watch, "one", "reply", now);
         finish(&mut watch, "a", now);
-        // Two devices may have the same name.
+        // It starts again before anyone could notice that it left, with a job that
+        // nobody will finish.
+        ask(&mut watch, "one", "reply", now);
+        give(&mut watch, "reply", "b", now);
         ask(&mut watch, "two", "reply", now);
+        watch.expire(now + WORKER_TIMEOUT / 2);
         assert_eq!(watch.workers.len(), 2);
-        ask(&mut watch, "two", "reply", now + LEASE);
-        ask(&mut watch, "three", "reply", now + LEASE);
-        assert!(!watch.workers.contains_key("one"));
-        assert_eq!(watch.workers["three"].tally.done, 1);
+
+        let later = now + LEASE;
+        ask(&mut watch, "two", "reply", later);
+        watch.expire(later);
+        assert_eq!(watch.workers.len(), 1);
+        let tally = &watch.workers["two"].tally;
+        assert_eq!((tally.done, tally.lost, tally.recent.len()), (1, 1, 1));
+
+        // A worker that is away stays, if no other has its name.
+        watch.expire(later + LEASE);
+        assert_eq!(watch.workers.len(), 1);
     }
 
     #[test]
