@@ -9,7 +9,7 @@ use uuid::Uuid;
 use crate::environment::{Environment, hash};
 use crate::protocol::{
     Engine, FIRST_PRIORITY, FailReason, Heartbeat, JobRequest, JobResponse, Outcome, Resources,
-    WorkRequest, from_text,
+    WorkRequest, from_text, stop_subject,
 };
 
 /// How many times a job may fail or lose its worker before giving up.
@@ -235,6 +235,8 @@ pub struct Queue {
     /// Runs that nobody waits for, by the same id, and when to forget each one.
     /// Their workers are told to stop.
     unwanted: HashMap<String, Instant>,
+    /// Subjects that tell those workers so, until `stops` returns them.
+    stops: Vec<String>,
     /// How long the last jobs of each kind ran, the kind that ended last at the end.
     durations: Vec<(Kind, Vec<Duration>)>,
     /// Why this master gives no more jobs, if that is so.
@@ -609,7 +611,10 @@ impl Queue {
                     };
                     self.judged.insert(run, judged);
                 }
-                _ => drop(self.unwanted.insert(run, deadline)),
+                (guest, _) => {
+                    self.stops.push(stop_subject(guest.as_deref(), &run));
+                    self.unwanted.insert(run, deadline);
+                }
             }
         }
         Some(job)
@@ -652,6 +657,12 @@ impl Queue {
         std::mem::take(&mut self.caught)
     }
 
+    /// Where to publish so that workers stop runs that nobody waits for, since the
+    /// last call.
+    pub fn stops(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.stops)
+    }
+
     /// Whether the guest has a job that needs the object.
     pub fn guest_reads(&self, guest: &str, object: &str) -> bool {
         let is_guest = |name: &Option<String>| name.as_deref() == Some(guest);
@@ -666,6 +677,13 @@ impl Queue {
     /// Ends every job with an error, and gives no more jobs.
     pub fn stop(&mut self, error: &str) -> Vec<Finished> {
         self.stopped = Some(error.into());
+        let held = self.jobs.iter().filter(|(_, job)| job.deadline.is_some());
+        let held = held.map(|(id, job)| stop_subject(job.guest.as_deref(), id));
+        let seconds = self.seconds.iter();
+        let seconds = seconds.map(|(id, run)| stop_subject(run.guest.as_deref(), id));
+        let judged = self.judged.iter();
+        let judged = judged.map(|(id, run)| stop_subject(Some(&run.guest), id));
+        self.stops.extend(held.chain(seconds).chain(judged));
         self.pending.clear();
         self.unconfirmed.clear();
         self.seconds.clear();
@@ -1848,8 +1866,10 @@ mod tests {
             let (job, _) = queue.finish(won, None, now).unwrap();
             assert_eq!(job.worker.as_deref(), Some(winner.0));
             assert!(job.confirmed);
+            assert_eq!(queue.stops(), [stop_subject(None, loser.1)]);
+            assert!(queue.stops().is_empty());
 
-            // The other one hears it at its next heartbeat, and its output is not used.
+            // If it misses that, it hears it at its next heartbeat. Its output is not used.
             assert_eq!(queue.renew(&beat(loser.1), now), Some(false));
             let late = response_of(loser.0, loser.1, 1, success());
             assert!(queue.has(loser.1) && queue.finish(late, None, now).is_none());
@@ -1857,6 +1877,25 @@ mod tests {
             assert!(queue.expire(now + LEASE).is_empty());
             assert_eq!(queue.renew(&beat(loser.1), now + LEASE), None);
         }
+    }
+
+    #[test]
+    fn master_that_stops_tells_everyone_who_has_a_job() {
+        let (mut queue, [mine, bob, _], _receiver) = queue_for_guests();
+        let now = Instant::now();
+        queue.jobs.get_mut("a").unwrap().copies = true;
+        queue.hand_out(&bob, Some("bob"), now, false).unwrap();
+        queue.hand_out(&mine, None, now, false).unwrap();
+        let copy = queue.hand_out(&mine, None, now, false).unwrap().job_id;
+        // The guest goes on after this, to be compared.
+        output_of_mine(&mut queue, &copy, now);
+        assert!(queue.stops().is_empty());
+
+        queue.stop("the script ended");
+        let mut stops = queue.stops();
+        stops.sort();
+        assert_eq!(stops, ["_INBOX.stop.b", "_INBOX_bob.stop.a"]);
+        assert!(queue.hand_out(&mine, None, now, false).is_none());
     }
 
     #[test]

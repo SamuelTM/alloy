@@ -10,6 +10,7 @@ use async_nats::{Client, Subscriber};
 use futures_util::StreamExt;
 use futures_util::stream::FuturesOrdered;
 use serde::de::DeserializeOwned;
+use tokio::runtime::Handle;
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use uuid::Uuid;
@@ -25,6 +26,8 @@ use crate::queue::{Delivery, Finished, Job, JobOptions, Output, Queue, Stored};
 
 const LEASE_CHECK: Duration = Duration::from_secs(1);
 const PENDING_CHECK: Duration = Duration::from_millis(50);
+/// How long to try to tell the workers to stop. Those that miss it notice later.
+const STOP_WAIT: Duration = Duration::from_secs(1);
 /// How many inputs are stored at the same time.
 const TRANSFERS: usize = 16;
 /// Workers need a moment to show up before warning that none can run a job.
@@ -37,8 +40,31 @@ const BANS_BUCKET: &str = "alloy-bans";
 pub struct Cluster {
     stores: Stores,
     queue: Arc<Mutex<Queue>>,
+    client: Client,
+    runtime: Handle,
     /// Aborted when the cluster is dropped.
     _tasks: JoinSet<()>,
+}
+
+/// The script ends or needs nothing else, so the workers do not have to go on.
+impl Drop for Cluster {
+    fn drop(&mut self) {
+        let stops = {
+            let mut queue = self.queue.lock().unwrap();
+            queue.stop("the master left");
+            queue.stops()
+        };
+        if stops.is_empty() {
+            return;
+        }
+        let tell = tell_to_stop(self.client.clone(), stops);
+        // The process may end right after this, so it waits if it can.
+        if Handle::try_current().is_ok() {
+            self.runtime.spawn(tell);
+        } else {
+            self.runtime.block_on(tell);
+        }
+    }
 }
 
 impl Cluster {
@@ -89,12 +115,14 @@ impl Cluster {
         }
         let fetches = client.subscribe(guest_subject("*", FETCH_SUBJECT)).await?;
         let shared = (client.clone(), stores.clone(), queue.clone());
-        tasks.spawn(serve_objects(fetches, shared));
-        tasks.spawn(expire_leases(stores.clone(), queue.clone(), bans));
+        tasks.spawn(serve_objects(fetches, shared.clone()));
+        tasks.spawn(expire_leases(shared, bans));
         tasks.spawn(warn_about_stuck_jobs(queue.clone()));
         Ok(Arc::new(Self {
             stores,
             queue,
+            client,
+            runtime: Handle::current(),
             _tasks: tasks,
         }))
     }
@@ -340,18 +368,45 @@ async fn renew_leases(mut heartbeats: Subscriber, client: Client, queue: Arc<Mut
     }
 }
 
-async fn expire_leases(stores: Stores, queue: Arc<Mutex<Queue>>, bans: Arc<Bans>) {
+async fn expire_leases(shared: Shared, bans: Arc<Bans>) {
     loop {
         tokio::time::sleep(LEASE_CHECK).await;
         let (finished, caught) = {
-            let mut queue = queue.lock().unwrap();
+            let mut queue = shared.2.lock().unwrap();
             (queue.expire(Instant::now()), queue.caught())
         };
+        end_jobs(finished, &shared);
+        punish(caught, &bans, &shared).await;
+    }
+}
+
+/// Tells the workers that still run the jobs to stop, and then sends the outputs.
+/// The script may end as soon as it has the last one.
+fn end_jobs(finished: Vec<Finished>, (client, stores, queue): &Shared) {
+    if finished.is_empty() {
+        return;
+    }
+    let stops = queue.lock().unwrap().stops();
+    let (client, stores) = (client.clone(), stores.clone());
+    tokio::spawn(async move {
+        tell_to_stop(client, stops).await;
         for job in finished {
             tokio::spawn(deliver(stores.clone(), job));
         }
-        punish(caught, &bans, &stores, &queue).await;
+    });
+}
+
+async fn tell_to_stop(client: Client, stops: Vec<String>) {
+    if stops.is_empty() {
+        return;
     }
+    let tell = async {
+        for subject in stops {
+            let _ = client.publish(subject, "".into()).await;
+        }
+        let _ = client.flush().await;
+    };
+    let _ = tokio::time::timeout(STOP_WAIT, tell).await;
 }
 
 /// Jobs that fit nowhere stay in the queue, in case a bigger node joins.
@@ -411,7 +466,7 @@ impl Bans {
 }
 
 async fn collect_results(mut results: Subscriber, shared: Shared, bans: Arc<Bans>) {
-    let (client, stores, queue) = shared;
+    let (client, _, queue) = &shared;
     while let Some(message) = results.next().await {
         let Some(mut response) = parse::<JobResponse>(&message.payload) else {
             continue;
@@ -430,16 +485,14 @@ async fn collect_results(mut results: Subscriber, shared: Shared, bans: Arc<Bans
         if let (true, Some(reply)) = (mine, message.reply) {
             let _ = client.publish(reply, "".into()).await;
         }
-        if let Some(job) = finished {
-            tokio::spawn(deliver(stores.clone(), job));
-        }
-        punish(caught, &bans, &stores, &queue).await;
+        end_jobs(finished.into_iter().collect(), &shared);
+        punish(caught, &bans, &shared).await;
     }
 }
 
 /// Bans the guests whose output differs from the one of a machine of the owner,
 /// and ends every job of this master.
-async fn punish(guests: Vec<String>, bans: &Bans, stores: &Stores, queue: &Mutex<Queue>) {
+async fn punish(guests: Vec<String>, bans: &Bans, shared: &Shared) {
     for guest in guests {
         bans.add(&guest).await;
         // Nobody knows which of the results that it gave alone are wrong.
@@ -449,10 +502,8 @@ async fn punish(guests: Vec<String>, bans: &Bans, stores: &Stores, queue: &Mutex
              too. Take its key away on the server with: alloy-setup revoke {guest}"
         );
         log(format!("alloy: {error}"));
-        let stopped = queue.lock().unwrap().stop(&error);
-        for job in stopped {
-            tokio::spawn(deliver(stores.clone(), job));
-        }
+        let stopped = shared.2.lock().unwrap().stop(&error);
+        end_jobs(stopped, shared);
     }
 }
 

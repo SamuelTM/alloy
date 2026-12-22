@@ -15,7 +15,7 @@ use alloy_core::https::serve;
 use alloy_core::log::log;
 use alloy_core::protocol::{
     Engine, HEARTBEAT_SUBJECT, Heartbeat, JobRequest, JobResponse, Outcome, PROTOCOL,
-    RESULT_SUBJECT, Resources, WORK_SUBJECT, WorkRequest, guest_of, usual_priority,
+    RESULT_SUBJECT, Resources, WORK_SUBJECT, WorkRequest, guest_of, stop_of, usual_priority,
 };
 use anyhow::Result;
 use async_nats::connection::State;
@@ -179,6 +179,16 @@ impl Watch {
                     }
                 }
                 Asked::Master { .. } => {}
+            }
+            return;
+        }
+        if let Some(job) = stop_of(subject) {
+            let ids: Vec<RunId> = (self.runs.keys().filter(|(id, _)| id == job))
+                .cloned()
+                .collect();
+            for id in ids {
+                let why = "the master does not want it anymore";
+                self.end(id, None, "stopped", why.into(), now);
             }
             return;
         }
@@ -615,6 +625,7 @@ fn respond(path: &str, client: &Client, watch: &Mutex<Watch>) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloy_core::protocol::stop_subject;
 
     const LEASE: Duration = Duration::from_secs(30);
 
@@ -699,14 +710,16 @@ mod tests {
     #[test]
     fn tells_lost_jobs_from_stopped_ones() {
         let (mut watch, now) = (Watch::default(), Instant::now());
-        for job in ["never got there", "copy"] {
+        for job in ["never got there", "copy", "told at once"] {
             ask(&mut watch, "one", "reply", now);
             give(&mut watch, "reply", job, now);
         }
         beat(&mut watch, "copy", "false", now);
+        watch.see(&stop_subject(None, "told at once"), None, b"", now);
+        assert_eq!(watch.runs.len(), 1);
         watch.expire(now + LEASE);
         let tally = &watch.workers["one"].tally;
-        assert_eq!((tally.stopped, tally.lost), (1, 1));
+        assert_eq!((tally.stopped, tally.lost), (2, 1));
     }
 
     #[test]

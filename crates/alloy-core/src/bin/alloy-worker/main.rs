@@ -21,11 +21,12 @@ use alloy_core::log::log;
 use alloy_core::protocol::{
     Engine, HEARTBEAT_SUBJECT, Heartbeat, INLINE_LIMIT, JobRequest, JobResponse, Outcome, PROTOCOL,
     RESULT_SUBJECT, Resources, Stores, WORK_SUBJECT, WorkRequest, from_text, get, get_to_file,
-    put_file, to_text,
+    put_file, stop_subject, to_text,
 };
 use anyhow::{Context, Result, anyhow};
 use async_nats::Client;
 use async_nats::connection::State;
+use futures_util::StreamExt;
 use tokio::task::JoinSet;
 use uuid::Uuid;
 
@@ -189,7 +190,7 @@ impl Worker {
         let start = Instant::now();
         let result = tokio::select! {
             result = self.run_job(job) => result,
-            reason = self.send_heartbeats(job) => {
+            reason = self.wait_for_stop(job) => {
                 // Dropping `run_job` killed the processes of the job.
                 log(format!("{} stopped: {reason}", job.job_id));
                 return;
@@ -239,6 +240,20 @@ impl Worker {
             }
         }
         false
+    }
+
+    /// Only returns when the job must stop, with the reason.
+    async fn wait_for_stop(&self, job: &JobRequest) -> &'static str {
+        let subject = stop_subject(None, &job.job_id);
+        // Without this, the answer to the next heartbeat says the same.
+        let told = async {
+            let mut stops = self.client.subscribe(subject).await.ok()?;
+            stops.next().await
+        };
+        tokio::select! {
+            Some(_) = told => "the master does not want it anymore",
+            reason = self.send_heartbeats(job) => reason,
+        }
     }
 
     /// Keeps the lease of the job. Only returns when the job must stop, with the reason.

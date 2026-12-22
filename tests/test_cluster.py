@@ -170,6 +170,24 @@ def test_idle_node_runs_a_job_that_another_node_is_slow_with(
     wait_until(lambda: not is_running(pid))
 
 
+def test_slow_node_stops_even_if_the_script_ends_with_the_last_result(
+    start_worker, module, tmp_path
+):
+    start_worker()
+    pid_file = tmp_path / "pid"
+    path = module(STUCK_ON_FIRST_WORKER)
+    script = f"""
+import alloy
+print(*alloy.connect({str(MASTER_ACCESS)!r}).map({str(path)!r}, [{str(pid_file).encode()!r}]))
+"""
+    master = subprocess.Popen([sys.executable, "-c", script])
+    wait_until(lambda: pid_file.exists() and pid_file.read_text())
+    start_worker()
+    assert master.wait(timeout=15) == 0
+    # Without the message of the master, it would go on for 30 seconds.
+    wait_until(lambda: not is_running(int(pid_file.read_text())), seconds=4)
+
+
 def test_node_of_the_first_priority_does_not_wait_to_copy_a_job(
     start_worker, cluster, module
 ):
@@ -240,6 +258,23 @@ next(batch)
 
     job = int(pid_file.read_text())
     wait_until(lambda: not is_running(job), seconds=4)
+    assert not (tmp_path / "done").exists()
+
+
+def test_jobs_stop_at_once_when_the_script_is_interrupted(start_worker, module, tmp_path):
+    start_worker()
+    path = module(MARK_WHEN_DONE)
+    pid_file = tmp_path / "pid"
+    script = f"""
+import alloy, pathlib, time
+batch = alloy.connect({str(MASTER_ACCESS)!r}).map({str(path)!r}, [{str(tmp_path).encode()!r}])
+pid_file = pathlib.Path({str(pid_file)!r})
+while not (pid_file.exists() and pid_file.read_text()):
+    time.sleep(0.05)
+raise KeyboardInterrupt
+"""
+    subprocess.run([sys.executable, "-c", script], stderr=subprocess.DEVNULL, timeout=15)
+    wait_until(lambda: not is_running(int(pid_file.read_text())), seconds=4)
     assert not (tmp_path / "done").exists()
 
 

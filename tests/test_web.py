@@ -145,6 +145,17 @@ def test_browser_stops_a_job_at_its_timeout(start_browser_worker, cluster, prime
     assert wait_for(page, lambda: next(quick)) == b"4"
 
 
+@pytest.mark.parametrize("guest", [None, "guest"])
+def test_browser_stops_at_once_when_the_master_leaves(start_browser_worker, primes, guest):
+    page = start_browser_worker(guest=guest)
+    batch = alloy.connect(MASTER_ACCESS, check_guests=0).map(primes, [b"0 4000000000"], ram_mb=16)
+    playwright.expect(page.locator("#jobs")).to_have_text("1")
+    del batch
+    # Without the message of the master, it would go on for 30 seconds.
+    log = page.locator("#log")
+    playwright.expect(log).to_contain_text("the master does not want it anymore", timeout=4000)
+
+
 def test_browser_only_takes_what_its_owner_gives(start_browser_worker, cluster, primes, wait_for_error):
     start_browser_worker(ram_mb=8)
     # The batch only lives while something holds it.

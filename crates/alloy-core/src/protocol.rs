@@ -67,6 +67,19 @@ pub fn guest_inbox(guest: &str) -> String {
     format!("_INBOX_{guest}")
 }
 
+/// The master publishes here when nobody waits for a run anymore, so that its worker
+/// stops at once. It is where the worker gets its replies, so it may listen there.
+pub fn stop_subject(guest: Option<&str>, job_id: &str) -> String {
+    let inbox = guest.map_or("_INBOX".into(), guest_inbox);
+    format!("{inbox}.stop.{job_id}")
+}
+
+/// The job that a subject says to stop, if it is one of those.
+pub fn stop_of(subject: &str) -> Option<&str> {
+    let (inbox, job_id) = subject.split_once(".stop.")?;
+    (inbox.starts_with("_INBOX") && !inbox.contains('.')).then_some(job_id)
+}
+
 /// Version of these messages. It changes when an older program would misread them.
 pub const PROTOCOL: u32 = 2;
 

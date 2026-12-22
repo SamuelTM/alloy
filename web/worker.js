@@ -59,10 +59,11 @@ export async function start(settings, log) {
   // gets its replies in a place of its own, and cannot use the stores.
   const [seed, guest] = settings.key.split(".").reverse();
   const subject = (name) => (guest ? `alloy.guest.${guest}.${name}` : `alloy.${name}`);
+  const inbox = guest ? `_INBOX_${guest}` : "_INBOX";
   const client = await wsconnect({
     servers: settings.server,
     authenticator: nkeyAuthenticator(new TextEncoder().encode(seed)),
-    ...(guest && { inboxPrefix: `_INBOX_${guest}` }),
+    inboxPrefix: inbox,
     // The server or the network may be away for a long time.
     maxReconnectAttempts: -1,
   });
@@ -159,8 +160,15 @@ export async function start(settings, log) {
     const start = performance.now();
     // Errors that get here come from the network, and may not happen again.
     const work = runJob(run).catch((error) => rejected(error, true));
-    const outcome = await Promise.race([work, sendHeartbeats(run)]);
+    // Without this message, the answer to the next heartbeat says the same.
+    let stops;
+    const told = new Promise((resolve) => {
+      const callback = (error) => error || resolve("the master does not want it anymore");
+      stops = client.subscribe(`${inbox}.stop.${job.job_id}`, { callback });
+    });
+    const outcome = await Promise.race([work, sendHeartbeats(run), told]);
     run.done = true;
+    stops.unsubscribe();
     run.thread?.terminate();
     if (typeof outcome === "string") {
       log(`${job.job_id} stopped: ${outcome}`);
