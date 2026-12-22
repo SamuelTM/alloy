@@ -26,7 +26,7 @@
 </head>
 <body>
 <h1>alloy worker</h1>
-<p>This device runs jobs of your cluster while this page stays open and on the screen.</p>
+<p>This device runs jobs of your cluster while this page stays open. On a phone, keep it on the screen. On a computer with Chrome, you can minimize the window.</p>
 
 <form id="settings">
   <fieldset>
@@ -83,6 +83,7 @@ const megabytes = (bytes) => `${(bytes / 2 ** 20).toFixed(1)} MB`;
 
 let node = null;
 let lock = null;
+let call = [];
 
 // What the browser knows about the device is the first guess: Safari tells
 // neither the memory nor more than 8 threads, and Chrome no more than 8 GB.
@@ -129,9 +130,29 @@ async function keepAwake() {
   } catch {}
 }
 
+// A minimized page loses that lock, so the computer may sleep, and Chrome may
+// freeze a page that works a lot. A call prevents both, so the page calls itself.
+async function callItself() {
+  try {
+    const [from, to] = (call = [new RTCPeerConnection(), new RTCPeerConnection()]);
+    // Chrome only counts a call that has an open channel.
+    from.createDataChannel("awake");
+    for (const [one, other] of [[from, to], [to, from]]) {
+      // The last candidate is empty. By then the description has all addresses.
+      const ready = new Promise((done) => {
+        one.onicecandidate = ({ candidate }) => candidate || done();
+      });
+      await one.setLocalDescription();
+      await ready;
+      await other.setRemoteDescription(one.localDescription);
+    }
+  } catch {}
+}
+
 function stopped(reason) {
   node = null;
   lock?.release();
+  for (const end of call) end.close();
   field("state").textContent = reason;
   field("start").textContent = "Start";
   for (const input of form.querySelectorAll("input")) input.disabled = false;
@@ -171,6 +192,7 @@ form.addEventListener("submit", async (event) => {
   field("start").textContent = "Stop";
   for (const input of form.querySelectorAll("input")) input.disabled = true;
   keepAwake();
+  callItself();
   showPageMemory();
 });
 

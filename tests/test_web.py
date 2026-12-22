@@ -104,6 +104,26 @@ def test_browser_runs_rust_jobs(start_browser_worker, cluster, primes):
     assert "share" not in page.locator("#log").inner_text()
 
 
+def test_page_calls_itself_while_it_works(page, start_browser_worker):
+    # Chrome keeps a page with a call running, and the computer awake.
+    page.evaluate(
+        """() => {
+            window.ends = [];
+            window.RTCPeerConnection = class extends RTCPeerConnection {
+                constructor() {
+                    super();
+                    ends.push(this);
+                }
+            };
+        }"""
+    )
+    start_browser_worker()
+    states = "ends.map((end) => end.connectionState).join()"
+    page.wait_for_function(f"{states} === 'connected,connected'")
+    page.click("#start")
+    page.wait_for_function(f"{states} === 'closed,closed'")
+
+
 def test_browser_says_how_a_job_failed(start_browser_worker, cluster, primes):
     page = start_browser_worker()
     batch = cluster.map(primes, [b"no numbers", b"0 10"], ram_mb=16)

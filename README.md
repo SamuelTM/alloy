@@ -132,9 +132,11 @@ installed: the device opens a page.
    the `key` from `cluster/worker/cluster.toml`, say what the device has and what
    it gives, and press Start.
 
-The device works while the page is open and on the screen, and the page keeps the
-screen on. As on other machines, each job has one thread, and stops when it needs
-more than its `ram_mb`. The page shows the memory that the running jobs use.
+The device works while the page is open. On a phone the page must be on the screen,
+which it keeps on. On a computer with Chrome you can minimize the window: the page
+keeps the computer awake, until you close the page or the lid. As on other machines,
+each job has one thread, and stops when it needs more than its `ram_mb`. The page
+shows the memory that the running jobs use.
 
 A cluster from an older alloy needs these lines in `cluster/server/nats.conf`, with
 the two paths that the `tls` block of that file has, and a restart of the server:
