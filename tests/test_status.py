@@ -16,14 +16,16 @@ def run(inputs):
     return open(inputs[0], "rb").read()
 """
 
-SLOW = """
-import time
+# The input is the path of a file. The job runs until that file exists.
+WAIT_FOR_FILE = """
+import os, time
 
 def run(inputs):
-    data = open(inputs[0], "rb").read()
-    assert data != b"bad", "no good"
-    time.sleep(1.5)
-    return data
+    path = open(inputs[0], "rb").read()
+    assert path != b"bad", "no good"
+    while not os.path.exists(path.decode()):
+        time.sleep(0.05)
+    return path
 """
 
 
@@ -53,20 +55,22 @@ def state():
     program.wait()
 
 
-def test_shows_workers_and_jobs(cluster, module, start_worker, state):
+def test_shows_workers_and_jobs(cluster, module, start_worker, state, tmp_path):
     start_worker(threads=2)
-    path = module(SLOW)
-    batch = cluster.map(path, [b"good", b"good"], ram_mb=400, copies=False)
+    path = module(WAIT_FOR_FILE)
+    end = tmp_path / "end"
+    batch = cluster.map(path, [str(end).encode()] * 2, ram_mb=400, copies=False)
     running = state(lambda state: len(state["runs"]) == 2)
     assert [run["worker"] for run in running["runs"]] == ["worker-0"] * 2
     assert len({run["batch"] for run in running["runs"]}) == 1
+    end.touch()
     list(batch)
     with pytest.raises(RuntimeError, match="no good"):
         list(cluster.map(path, [b"bad"]))
     ended = state(lambda state: any(end["status"] == "failed" for end in state["ends"]))
     [worker] = ended["workers"]
     assert (worker["name"], worker["done"]) == ("worker-0", 2)
-    assert worker["average"] >= 1.5
+    assert worker["average"] > 0
     assert "no good" in ended["ends"][0]["detail"]
     # Another test may have had this guest banned.
     assert set(ended["banned"]) <= {"cheater"}
