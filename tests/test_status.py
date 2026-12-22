@@ -56,7 +56,7 @@ def state():
 
 
 def test_shows_workers_and_jobs(cluster, module, start_worker, state, tmp_path):
-    start_worker(threads=2)
+    start_worker(threads=2, priority=1)
     path = module(WAIT_FOR_FILE)
     end = tmp_path / "end"
     batch = cluster.map(path, [str(end).encode()] * 2, ram_mb=400, copies=False)
@@ -70,6 +70,7 @@ def test_shows_workers_and_jobs(cluster, module, start_worker, state, tmp_path):
     ended = state(lambda state: any(end["status"] == "failed" for end in state["ends"]))
     [worker] = ended["workers"]
     assert (worker["name"], worker["done"]) == ("worker-0", 2)
+    assert worker["priority"] == 1
     assert worker["average"] > 0
     assert "no good" in ended["ends"][0]["detail"]
     # Another test may have had this guest banned.

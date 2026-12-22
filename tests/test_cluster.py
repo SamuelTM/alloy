@@ -170,6 +170,32 @@ def test_idle_node_runs_a_job_that_another_node_is_slow_with(
     wait_until(lambda: not is_running(pid))
 
 
+def test_node_of_the_first_priority_does_not_wait_to_copy_a_job(
+    start_worker, cluster, module
+):
+    source = f"""
+import time
+
+def run(inputs):
+    data = open(inputs[0], "rb").read()
+    # The second job is only slow on the first worker.
+    if data == b"first":
+        time.sleep(4)
+    elif {WORKER_NAME} == "worker-0":
+        time.sleep(60)
+    return data
+"""
+    start_worker()
+    batch = cluster.map(module(source), [b"first", b"second"])
+    assert next(batch) == b"first"
+    start = time.monotonic()
+    start_worker(priority=1)
+    assert next(batch) == b"second"
+    assert batch.worker == "worker-1"
+    # Another node would wait until the job had run for 6 seconds.
+    assert time.monotonic() - start < 5
+
+
 def test_job_survives_the_death_of_its_worker(start_worker, cluster, module, tmp_path):
     first = start_worker()
     pid_file = tmp_path / "pid"

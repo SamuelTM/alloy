@@ -174,6 +174,7 @@ impl Worker {
             allow_install: native.enabled && native.allow_install,
             engines: self.config.engines(),
             free,
+            priority: self.config.node.priority,
         };
         let body = serde_json::to_vec(&request).expect("requests are valid JSON");
         let message = self.client.request(WORK_SUBJECT, body.into()).await.ok()?;

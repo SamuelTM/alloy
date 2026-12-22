@@ -92,6 +92,7 @@ def server():
 CONFIG = """
 [node]
 name = "{name}"
+priority = {priority}
 
 [limits.cpu]
 max_threads = {threads}
@@ -124,6 +125,7 @@ def start_worker(tmp_path):
         python=sys.executable,
         native=True,
         allow_install=False,
+        priority=2,
         output=None,
     ) -> subprocess.Popen:
         name = f"worker-{len(processes)}"
@@ -132,6 +134,7 @@ def start_worker(tmp_path):
         path.write_text(
             CONFIG.format(
                 name=name,
+                priority=priority,
                 threads=threads,
                 ram_mb=ram_mb,
                 vram_mb=vram_mb,

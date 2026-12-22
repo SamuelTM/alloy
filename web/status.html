@@ -61,14 +61,14 @@
 <h2>Workers</h2>
 <div class="scroll"><table>
   <thead><tr>
-    <th>Name</th><th>Threads in use</th><th>Memory reserved</th><th>Runs</th>
+    <th>Name</th><th class="number">Priority</th><th>Threads in use</th><th>Memory reserved</th><th>Runs</th>
     <th class="number">Last hour</th><th class="number">Done</th><th class="number">Average time</th>
     <th class="number">Failed</th><th class="number">Rejected</th><th class="number">Stopped</th>
     <th class="number">Lost</th><th>Last contact</th>
   </tr></thead>
   <tbody id="workers"></tbody>
 </table></div>
-<p class="soft">Stopped: the master no longer wanted the job, for example because a copy ended first. Lost: the worker went silent, or never got the job.</p>
+<p class="soft">Priority: when idle, a worker with 1 runs the jobs that workers with 2 still have. Stopped: the master no longer wanted the job, for example because a copy ended first. Lost: the worker went silent, or never got the job.</p>
 
 <h2>Running jobs</h2>
 <div class="scroll"><table>
@@ -166,6 +166,7 @@ function showWorker(worker) {
   if (worker.allow_install) engines.push("installs packages");
   const cells = [
     cell([text(worker.name, "nowrap"), ...notes]),
+    cell(String(worker.priority), "number"),
     used(limits, free, "threads", String),
     used(limits, free, "ram_mb", size),
     cell(engines.join(", ")),

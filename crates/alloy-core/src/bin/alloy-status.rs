@@ -15,7 +15,7 @@ use alloy_core::https::serve;
 use alloy_core::log::log;
 use alloy_core::protocol::{
     Engine, HEARTBEAT_SUBJECT, Heartbeat, JobRequest, JobResponse, Outcome, PROTOCOL,
-    RESULT_SUBJECT, Resources, WORK_SUBJECT, WorkRequest, guest_of,
+    RESULT_SUBJECT, Resources, WORK_SUBJECT, WorkRequest, guest_of, usual_priority,
 };
 use anyhow::Result;
 use async_nats::connection::State;
@@ -82,6 +82,7 @@ struct Worker {
     free: Resources,
     engines: Vec<Engine>,
     allow_install: bool,
+    priority: u8,
     protocol: u32,
     seen: Instant,
     tally: Tally,
@@ -239,6 +240,8 @@ impl Watch {
             free: request.free,
             engines: request.engines,
             allow_install: request.allow_install,
+            // Masters do not look at the priority of a guest.
+            priority: guest.map_or(request.priority, |_| usual_priority()),
             protocol: request.protocol,
             seen: now,
             tally,
@@ -392,6 +395,7 @@ impl Watch {
                 "free": worker.free,
                 "engines": worker.engines,
                 "allow_install": worker.allow_install,
+                "priority": worker.priority,
                 // A master gives no jobs to a worker with another version.
                 "same_protocol": worker.protocol == PROTOCOL,
                 "online": worker.seen + WORKER_TIMEOUT > now,
@@ -542,6 +546,7 @@ async fn answer_when_idle(client: Client, watch: Arc<Mutex<Watch>>, reply: Subje
         allow_install: false,
         engines: Vec::new(),
         free: Resources::default(),
+        priority: usual_priority(),
     };
     let request = serde_json::to_vec(&request).expect("requests are valid JSON");
     let _ = client
@@ -605,6 +610,7 @@ mod tests {
             allow_install: false,
             engines: vec![Engine::Wasm],
             free: Resources::default(),
+            priority: usual_priority(),
         };
         let request = serde_json::to_vec(&request).unwrap();
         watch.see(WORK_SUBJECT, Some(reply), &request, now);

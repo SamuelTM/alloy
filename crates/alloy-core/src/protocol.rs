@@ -102,6 +102,14 @@ fn first_engines() -> Vec<Engine> {
     vec![Engine::Native]
 }
 
+/// The priority of a node that does not wait to copy the jobs of the others.
+pub const FIRST_PRIORITY: u8 = 1;
+
+/// The priority of the other nodes. Browsers and older workers do not send theirs.
+pub fn usual_priority() -> u8 {
+    2
+}
+
 /// What a job needs, or what a node gives.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Resources {
@@ -157,6 +165,8 @@ pub struct WorkRequest {
     pub engines: Vec<Engine>,
     /// What the worker can give right now.
     pub free: Resources,
+    #[serde(default = "usual_priority")]
+    pub priority: u8,
 }
 
 /// Object with the files of an `Environment`, and their hash.

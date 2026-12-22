@@ -333,6 +333,12 @@ runs a job that another machine still has, starting with the oldest. The output
 that comes first counts, and the other machine then stops that job. Once some jobs
 of the batch have ended, only a job that has run one and a half times as long as
 most of them is copied.
+
+Your fastest machines do not have to wait that long. Set `priority = 1` in `[node]`
+of their `node-config.toml`, and start their workers again. When no job waits for
+them, they run the jobs that machines with `priority = 2` still have, starting with
+the newest. Machines that do not set it have 2, and so do guests and browsers.
+
 Jobs that must not run twice at the same time, like those that write to a shared
 folder, need `copies=False`:
 

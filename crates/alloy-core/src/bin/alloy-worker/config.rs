@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use alloy_core::protocol::{Engine, Resources};
+use alloy_core::protocol::{Engine, FIRST_PRIORITY, Resources, usual_priority};
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 
@@ -24,6 +24,9 @@ pub struct Node {
     /// Where jobs run. A relative path starts at the folder of the config file.
     #[serde(default = "default_data_dir")]
     pub data_dir: PathBuf,
+    /// With 1, the node copies the jobs of nodes with 2 as soon as it is idle.
+    #[serde(default = "usual_priority")]
+    pub priority: u8,
 }
 
 fn default_data_dir() -> PathBuf {
@@ -127,6 +130,10 @@ impl Config {
             config.limits.cpu.max_threads > 0,
             "max_threads must be at least 1"
         );
+        ensure!(
+            (FIRST_PRIORITY..=usual_priority()).contains(&config.node.priority),
+            "priority in [node] must be 1 or 2"
+        );
         // Jobs run in other folders, so the path cannot stay relative.
         let folder = std::path::absolute(path)?;
         let folder = folder.parent().context("the config file has no folder")?;
@@ -170,6 +177,13 @@ mod tests {
         let config = Config::load(&path).unwrap();
         assert_eq!(config.engines(), [Engine::Wasm]);
         assert_eq!(config.node.data_dir, folder.path().join("alloy-data"));
+        assert_eq!(config.node.priority, 2);
+
+        std::fs::write(&path, example.replace("# priority = 1", "priority = 1")).unwrap();
+        assert_eq!(Config::load(&path).unwrap().node.priority, 1);
+        std::fs::write(&path, example.replace("# priority = 1", "priority = 3")).unwrap();
+        let error = Config::load(&path).err().unwrap();
+        assert!(error.to_string().contains("must be 1 or 2"));
 
         std::fs::write(&path, example.replace("enabled = false", "enabled = true")).unwrap();
         let config = Config::load(&path).unwrap();

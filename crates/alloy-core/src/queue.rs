@@ -8,8 +8,8 @@ use uuid::Uuid;
 
 use crate::environment::{Environment, hash};
 use crate::protocol::{
-    Engine, FailReason, Heartbeat, JobRequest, JobResponse, Outcome, Resources, WorkRequest,
-    from_text,
+    Engine, FIRST_PRIORITY, FailReason, Heartbeat, JobRequest, JobResponse, Outcome, Resources,
+    WorkRequest, from_text,
 };
 
 /// How many times a job may fail or lose its worker before giving up.
@@ -155,6 +155,7 @@ struct SeenWorker {
     engines: Vec<Engine>,
     /// Its name, if it is a guest.
     guest: Option<String>,
+    priority: u8,
     at: Instant,
 }
 
@@ -317,6 +318,7 @@ impl Queue {
             allow_install: work.allow_install,
             engines: work.engines.clone(),
             guest: guest.map(str::to_string),
+            priority: work.priority,
             at: now,
         };
         self.workers.insert(work.session.clone(), seen);
@@ -459,9 +461,13 @@ impl Queue {
         self.start_second(id, work, guest, now, false)
     }
 
-    /// Gives an idle machine of the owner a job that another worker has, the one
-    /// that started first. The output that comes first counts. A guest gets no
-    /// copy, since what it gives alone may be wrong.
+    /// Gives an idle machine of the owner a job that another worker has. The output
+    /// that comes first counts. A guest gets no copy, since what it gives alone may
+    /// be wrong.
+    ///
+    /// Late jobs come first, the one that started first before the others. A
+    /// machine of the first priority then gets any job that no such machine has,
+    /// even one that has a copy already.
     fn copy_run(
         &mut self,
         work: &WorkRequest,
@@ -471,25 +477,51 @@ impl Queue {
         if guest.is_some() {
             return None;
         }
-        let fits = |(id, job): &(&String, &Job)| {
+        let fits = |(_, job): &(&String, &Job)| {
             let kind = Kind::of(&job.request);
-            let age = job
-                .started
-                .map(|started| now.saturating_duration_since(started));
             job.copies
                 && job.deadline.is_some()
                 && !job.sender.is_closed()
                 // Never on the machine that has it, or where it failed.
                 && job.holder.as_deref() != Some(&work.session)
                 && !job.failed_on.contains(&work.session)
-                && !self.seconds.values().any(|second| second.job == **id)
                 && kind.can_run_on(&work.free, work.allow_install, &work.engines)
                 && !self.refused(&work.session, &kind, now)
-                && age.is_some_and(|age| self.late(&kind, age))
         };
-        let jobs = self.jobs.iter().filter(fits);
-        let (id, _) = jobs.min_by_key(|(_, job)| job.started)?;
+        let late = |(id, job): &(&String, &Job)| {
+            let age = (job.started).map(|started| now.saturating_duration_since(started));
+            !self.seconds.values().any(|second| second.job == **id)
+                && age.is_some_and(|age| self.late(&Kind::of(&job.request), age))
+        };
+        let jobs = || self.jobs.iter().filter(fits);
+        let (id, _) = (jobs().filter(late).min_by_key(|(_, job)| job.started)).or_else(|| {
+            // A job in line that needs more than what is free now would wait
+            // forever if copies kept the machine busy.
+            let in_line = self.pending.iter().any(|(kind, _)| {
+                kind.can_run_on(&work.limits, work.allow_install, &work.engines)
+                    && !self.refused(&work.session, kind, now)
+            });
+            if work.priority != FIRST_PRIORITY || in_line {
+                return None;
+            }
+            // The job that started last has the most left to do.
+            jobs()
+                .filter(|(id, job)| !self.on_first_priority(id, job))
+                .max_by_key(|(_, job)| job.started)
+        })?;
         self.start_second(id.clone(), work, None, now, true)
+    }
+
+    /// Whether a machine of the first priority runs the job. A guest is never one,
+    /// whatever it says.
+    fn on_first_priority(&self, id: &str, job: &Job) -> bool {
+        let is_first = |session: &String| {
+            self.workers
+                .get(session)
+                .is_some_and(|worker| worker.guest.is_none() && worker.priority == FIRST_PRIORITY)
+        };
+        job.holder.as_ref().is_some_and(is_first)
+            || (self.seconds.values()).any(|second| second.job == id && is_first(&second.session))
     }
 
     /// Whether a job that has run for `age` takes one and a half times as long as
@@ -1036,7 +1068,7 @@ impl Answer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::{EnvironmentRef, PROTOCOL, to_text};
+    use crate::protocol::{EnvironmentRef, PROTOCOL, to_text, usual_priority};
 
     const LEASE: Duration = Duration::from_secs(30);
     const NEEDED: Resources = Resources {
@@ -1082,6 +1114,14 @@ mod tests {
             allow_install: false,
             engines: vec![Engine::Native],
             free,
+            priority: usual_priority(),
+        }
+    }
+
+    fn first_priority(session: &str, free: Resources) -> WorkRequest {
+        WorkRequest {
+            priority: FIRST_PRIORITY,
+            ..worker(session, free)
         }
     }
 
@@ -1853,6 +1893,98 @@ mod tests {
         assert!(copy_for(&mut queue, "fast", now + seconds(22)).is_none());
         let (_, copied) = copy_for(&mut queue, "fast", now + seconds(23)).unwrap();
         assert_eq!(copied, "b");
+    }
+
+    #[test]
+    fn first_priority_copies_the_jobs_of_the_others_at_once_the_newest_first() {
+        let (mut queue, _receiver) = queue_with_copies(3);
+        let now = Instant::now();
+        let seconds = Duration::from_secs;
+        let mac = first_priority("mac", NEEDED);
+        queue.take(&worker("phone", NEEDED), None, now);
+        queue.take(&worker("phone", NEEDED), None, now + seconds(1));
+        queue.take(&mac, None, now);
+        let done = response_of("mac", "c", 1, success());
+        assert!(queue.finish(done, None, now + seconds(10)).is_some());
+
+        // The jobs are not late, so other machines wait.
+        let later = now + seconds(11);
+        assert!(copy_for(&mut queue, "laptop", later).is_none());
+        let first = queue.take(&mac, None, later).unwrap();
+        assert_eq!(first.inline_input.as_deref(), Some("b"));
+        let next = queue.take(&mac, None, later).unwrap();
+        assert_eq!(next.inline_input.as_deref(), Some("a"));
+        // One machine of the first priority is enough for each job.
+        assert!(queue.take(&mac, None, later).is_none());
+        let other = first_priority("other mac", NEEDED);
+        assert!(queue.take(&other, None, later).is_none());
+
+        // The phone goes on, and counts if it ends first.
+        assert_eq!(queue.renew(&beat("b"), later), Some(true));
+        let done = response_of("phone", "b", 1, success());
+        let (job, _) = queue.finish(done, None, later).unwrap();
+        assert_eq!(job.worker.as_deref(), Some("phone"));
+        assert_eq!(queue.renew(&beat(&first.job_id), later), Some(false));
+    }
+
+    #[test]
+    fn first_priority_runs_a_job_that_two_other_machines_have() {
+        let (mut queue, _receiver) = queue_with_copies(1);
+        let now = Instant::now();
+        queue.take(&worker("phone", NEEDED), None, now);
+        let (copy, _) = copy_for(&mut queue, "laptop", now).unwrap();
+        assert!(copy_for(&mut queue, "other", now).is_none());
+        let mac = first_priority("mac", NEEDED);
+        let fast = queue.take(&mac, None, now).unwrap().job_id;
+
+        let done = response_of("mac", &fast, 1, success());
+        let (job, _) = queue.finish(done, None, now).unwrap();
+        assert_eq!(job.worker.as_deref(), Some("mac"));
+        // Both of the others stop.
+        assert_eq!(queue.renew(&beat("a"), now), Some(false));
+        assert_eq!(queue.renew(&beat(&copy), now), Some(false));
+    }
+
+    #[test]
+    fn first_priority_leaves_room_for_a_job_in_line() {
+        let (mut queue, _receiver) = queue_with_copies(3);
+        let now = Instant::now();
+        let mut mac = first_priority("mac", NEEDED);
+        queue.take(&mac, None, now);
+        queue.take(&worker("phone", NEEDED), None, now);
+        let done = response_of("mac", "a", 1, success());
+        assert!(queue.finish(done, None, now).is_some());
+        queue.timed(Kind::of(&queue.jobs["b"].request), LEASE);
+        queue.timed(Kind::of(&queue.jobs["b"].request), LEASE);
+
+        // The last job needs both threads, and one is busy.
+        let mut big = queue.jobs.remove("c").unwrap();
+        big.request.resources.threads = 2;
+        queue.pending.clear();
+        queue.push(big);
+        mac.limits.threads = 2;
+        assert!(queue.take(&mac, None, now).is_none());
+        mac.free.threads = 2;
+        assert_eq!(queue.take(&mac, None, now).unwrap().job_id, "c");
+        assert!(queue.take(&mac, None, now).is_some());
+    }
+
+    #[test]
+    fn guest_does_not_count_as_first_priority() {
+        let (mut queue, [mine, bob, _], _receiver) = queue_for_guests();
+        let now = Instant::now();
+        let first = |work| WorkRequest {
+            priority: FIRST_PRIORITY,
+            ..work
+        };
+        let (mine, bob) = (first(mine), first(bob));
+        queue.jobs.get_mut("a").unwrap().copies = true;
+        queue.hand_out(&bob, Some("bob"), now, false).unwrap();
+        queue.timed(Kind::of(&queue.jobs["a"].request), LEASE);
+        assert_eq!(queue.hand_out(&mine, None, now, false).unwrap().job_id, "b");
+        assert!(queue.hand_out(&bob, Some("bob"), now, false).is_none());
+        let copy = queue.hand_out(&mine, None, now, false).unwrap();
+        assert_eq!(copy.inline_input.as_deref(), Some("input of a"));
     }
 
     #[test]

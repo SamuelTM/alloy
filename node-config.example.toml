@@ -3,6 +3,8 @@
 [node]
 name = "my-computer"
 # data_dir = "alloy-data"  # Where jobs run, relative to this file
+# priority = 1             # For your fastest machines. When idle, they run the jobs
+#                          # that machines with 2, the default, still have
 
 [limits.cpu]
 max_threads = 4   # Sum of the threads of all running jobs
