@@ -95,7 +95,10 @@ struct Run {
     session: Option<String>,
     request: Option<JobRequest>,
     started: Option<Instant>,
+    /// Counts from the last answer of the master, like in the worker.
     deadline: Instant,
+    /// Whether the last heartbeat got no answer yet.
+    unanswered: bool,
 }
 
 impl Run {
@@ -169,7 +172,13 @@ impl Watch {
                     let why = "the master does not want it anymore";
                     self.end(id, None, "stopped", why.into(), now);
                 }
-                Asked::Heartbeat(_) | Asked::Master { .. } => {}
+                Asked::Heartbeat(id) => {
+                    if let Some(run) = self.runs.get_mut(&id) {
+                        run.deadline = now + run.lease();
+                        run.unanswered = false;
+                    }
+                }
+                Asked::Master { .. } => {}
             }
             return;
         }
@@ -198,9 +207,10 @@ impl Watch {
                 session: None,
                 request: None,
                 started: None,
-                deadline: now,
+                deadline: now + UNKNOWN_LEASE,
+                unanswered: true,
             });
-            run.deadline = now + run.lease();
+            run.unanswered = true;
             let session = run.session.as_ref();
             if let Some(worker) = session.and_then(|session| self.workers.get_mut(session)) {
                 worker.seen = now;
@@ -261,6 +271,7 @@ impl Watch {
             request: Some(request),
             started: Some(now),
             deadline: now,
+            unanswered: false,
         };
         run.deadline = now + run.lease();
         self.runs.insert(id, run);
@@ -334,14 +345,20 @@ impl Watch {
         self.ends.truncate(ENDS_KEPT);
     }
 
-    /// Ends the jobs whose worker went silent, and forgets what is too old.
+    /// Ends the jobs whose worker or master went silent, and forgets what is too old.
     fn expire(&mut self, now: Instant) {
         self.asked.retain(|_, (_, at)| *at + REPLY_WAIT > now);
         let lost = self.runs.iter().filter(|(_, run)| run.deadline <= now);
-        let lost: Vec<RunId> = lost.map(|(id, _)| id.clone()).collect();
-        for id in lost {
-            let why = "the worker stopped responding, or never got the job";
-            self.end(id, None, "lost", why.into(), now);
+        let lost: Vec<_> = lost.map(|(id, run)| (id.clone(), run.unanswered)).collect();
+        for (id, unanswered) in lost {
+            // A master leaves when its batch is over, even if a copy still runs.
+            let (status, why) = if unanswered {
+                ("stopped", "the master does not answer")
+            } else {
+                let why = "the worker stopped responding, or never got the job";
+                ("lost", why)
+            };
+            self.end(id, None, status, why.into(), now);
         }
         self.join_sessions(now);
         for worker in self.workers.values_mut() {
@@ -688,6 +705,26 @@ mod tests {
         }
         beat(&mut watch, "copy", "false", now);
         watch.expire(now + LEASE);
+        let tally = &watch.workers["one"].tally;
+        assert_eq!((tally.stopped, tally.lost), (1, 1));
+    }
+
+    #[test]
+    fn job_whose_master_left_ends_with_the_lease_and_is_not_lost() {
+        let (mut watch, now) = (Watch::default(), Instant::now());
+        for job in ["copy", "worker left"] {
+            ask(&mut watch, "one", "reply", now);
+            give(&mut watch, "reply", job, now);
+            beat(&mut watch, job, "true", now);
+        }
+        // The worker goes on until the lease ends, but nobody answers it.
+        let unheard = serde_json::json!({ "job_id": "copy", "attempt": 1 }).to_string();
+        let later = now + LEASE * 2 / 3;
+        watch.see(HEARTBEAT_SUBJECT, Some("beat"), unheard.as_bytes(), later);
+        watch.expire(later);
+        assert_eq!(watch.runs.len(), 2);
+        watch.expire(now + LEASE);
+        assert_eq!(watch.runs.len(), 0);
         let tally = &watch.workers["one"].tally;
         assert_eq!((tally.stopped, tally.lost), (1, 1));
     }
