@@ -275,10 +275,13 @@ export async function start(settings, log) {
     const { job } = run;
     const ram = job.resources.ram_mb;
     const pages = Math.min(ram * 16, 65536);
-    // Another node may have the memory, and this one may have it later.
-    const refused = (error) => rejected(`this browser did not give the job its ${ram} MB of RAM: ${error}`, true);
+    // Another node may have the room, and this one may have it later.
+    const refused = (error) =>
+      rejected(`this browser has no room for the memory of the job to grow to ${ram} MB: ${error}`, true);
     const over = () => failed("RESOURCE_LIMIT_EXCEEDED", `needed more than the ${ram} MB of RAM that it declared`);
-    // A browser may refuse a shared memory. Then the module runs without one.
+    // A browser may refuse a shared memory, or leave it no room to grow: it cannot
+    // move, and a browser of 32 bits runs out of addresses long before the device
+    // runs out of RAM. Then the module runs without one.
     for (let share = shared; ; share = false) {
       let message;
       try {
@@ -288,8 +291,8 @@ export async function start(settings, log) {
         if (error instanceof OverLimit) return over();
         message = { invalid: String(error), refused: error instanceof RangeError };
       }
+      if (share && (message.invalid || message.refused)) continue;
       if (message.invalid) {
-        if (share) continue;
         if (message.refused) return refused(message.invalid);
         return failed("EXCEPTION", `invalid module: ${message.invalid}`);
       }

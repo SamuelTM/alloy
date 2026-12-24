@@ -166,12 +166,30 @@ def test_browser_without_memory_gives_the_job_back(
     page.goto(page_server)
     start_browser_worker(page=page)
     batch = cluster.map(primes, [b"0 500"], ram_mb=16)
-    said = "rejected: this browser did not give the job its 16 MB"
+    said = "rejected: this browser has no room for the memory of the job to grow to 16 MB"
     playwright.expect(page.locator("#log")).to_contain_text(said)
     start_worker(native=False)
     assert wait_for(page, lambda: next(batch)) == b"95"
     assert batch.worker == "worker-0"
     small.close()
+
+
+def test_job_runs_where_a_shared_memory_cannot_grow(page, start_browser_worker, cluster, primes):
+    # Chrome of 32 bits may give a shared memory only the room that it starts with.
+    def leave_no_room(route):
+        response = route.fetch()
+        room = "...write(max)]"
+        assert room in response.text()
+        body = response.text().replace(room, "...write(shared ? min : max)]")
+        route.fulfill(response=response, body=body)
+
+    page.route("**/wasm.js", leave_no_room)
+    page.reload()
+    start_browser_worker()
+    counts = cluster.map(primes, [b"0 500", b"500 1000"], ram_mb=16)
+    playwright.expect(page.locator("#log")).to_contain_text("its size is only known when the job ends")
+    assert wait_for(page, lambda: [int(count) for count in counts]) == [95, 73]
+    playwright.expect(page.locator("#finished")).to_have_text("2 done, 0 failed")
 
 
 def test_browser_only_takes_what_its_owner_gives(start_browser_worker, cluster, primes, wait_for_error):
