@@ -156,6 +156,24 @@ def test_browser_stops_at_once_when_the_master_leaves(start_browser_worker, prim
     playwright.expect(log).to_contain_text("the master does not want it anymore", timeout=4000)
 
 
+def test_browser_without_memory_gives_the_job_back(
+    browser, page_server, start_browser_worker, start_worker, cluster, primes
+):
+    # The module starts with 17 pages of memory, and gets no more.
+    arguments = ["--ignore-certificate-errors", "--js-flags=--wasm-max-mem-pages=17"]
+    small = browser.browser_type.launch(channel="chrome", args=arguments)
+    page = small.new_page(ignore_https_errors=True)
+    page.goto(page_server)
+    start_browser_worker(page=page)
+    batch = cluster.map(primes, [b"0 500"], ram_mb=16)
+    said = "rejected: this browser did not give the job its 16 MB"
+    playwright.expect(page.locator("#log")).to_contain_text(said)
+    start_worker(native=False)
+    assert wait_for(page, lambda: next(batch)) == b"95"
+    assert batch.worker == "worker-0"
+    small.close()
+
+
 def test_browser_only_takes_what_its_owner_gives(start_browser_worker, cluster, primes, wait_for_error):
     start_browser_worker(ram_mb=8)
     # The batch only lives while something holds it.
@@ -172,7 +190,7 @@ def test_memory_of_a_module_stops_at_the_limit(page):
                 0, 97, 115, 109, 1, 0, 0, 0, 5, 3, 1, 0, 1,
                 7, 10, 1, 6, 109, 101, 109, 111, 114, 121, 2, 0,
             ]);
-            const limited = new WebAssembly.Module(limit(module, 2, true));
+            const limited = new WebAssembly.Module(limit(module, 2, true).code);
             const { memory } = new WebAssembly.Instance(limited).exports;
             memory.grow(1);
             try {

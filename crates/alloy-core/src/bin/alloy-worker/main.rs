@@ -350,7 +350,12 @@ impl Worker {
         };
         let result = match result {
             Ok(result) => result,
-            Err(error) => return Ok(rejected(error, false)),
+            Err(error) => {
+                // Other programs, or other jobs, may give the memory back soon.
+                let kind = error.downcast_ref().map(std::io::Error::kind);
+                let transient = kind == Some(std::io::ErrorKind::OutOfMemory);
+                return Ok(rejected(error, transient));
+            }
         };
         if let Err(failure) = result {
             return Ok(Outcome::Failed {

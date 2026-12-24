@@ -1,8 +1,9 @@
 //! Runs the Python code of a job in its own process.
 
 use std::fs::File;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
 
 use alloy_core::protocol::{FailReason, JobRequest};
@@ -12,7 +13,7 @@ use tokio::process::{Child, Command};
 use crate::config::Priority;
 #[cfg(target_os = "linux")]
 use crate::gpu;
-use crate::monitor::Monitor;
+use crate::monitor::{self, Monitor};
 
 /// Keeps error messages well below the NATS message limit.
 pub const MAX_ERROR_CHARS: usize = 8_000;
@@ -162,10 +163,36 @@ pub async fn run(
     }
     let log = tokio::fs::read(&log_path).await?;
     let log = String::from_utf8_lossy(&log);
+    let error = format!("{status}\n{}", last_chars(log.trim(), MAX_ERROR_CHARS));
+    // What the job used is free again. If that is still less than what it declared,
+    // the machine could not have given it. Otherwise the job asked for too much.
+    let ram_mb = job.resources.ram_mb;
+    if lacked_memory(status, &log) && monitor::available_mb()? < ram_mb {
+        return Err(out_of_memory(ram_mb, &error));
+    }
     Ok(Err(Failure {
         reason: FailReason::Exception,
-        error: format!("{status}\n{}", last_chars(log.trim(), MAX_ERROR_CHARS)),
+        error,
     }))
+}
+
+/// Whether the process ended like one that did not get memory.
+fn lacked_memory(status: ExitStatus, log: &str) -> bool {
+    // Linux kills a process when the memory of the machine ends.
+    #[cfg(unix)]
+    if std::os::unix::process::ExitStatusExt::signal(&status) == Some(libc::SIGKILL) {
+        return true;
+    }
+    #[cfg(not(unix))]
+    let _ = status;
+    let last_line = log.trim_end().lines().next_back();
+    last_line.is_some_and(|line| line.contains("MemoryError"))
+}
+
+/// The machine is to blame, and not the job. It may have the memory later.
+pub fn out_of_memory(ram_mb: u64, error: &str) -> anyhow::Error {
+    let error = format!("this machine did not give the job its {ram_mb} MB of RAM: {error}");
+    std::io::Error::new(ErrorKind::OutOfMemory, error).into()
 }
 
 fn lower_priority(command: &mut Command) {
@@ -253,5 +280,58 @@ mod windows {
             // SAFETY: the handle is closed once. Closing a null one only fails.
             unsafe { CloseHandle(self.0) };
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use alloy_core::protocol::{Engine, PROTOCOL, Resources};
+
+    use super::*;
+
+    /// Runs Python code that declared `ram_mb`, and returns how it failed.
+    async fn fail(code: &str, ram_mb: u64) -> Result<Failure> {
+        let folder = tempfile::tempdir().unwrap();
+        let module = format!("def run(inputs):\n    {code}\n");
+        std::fs::write(folder.path().join("job_module.py"), module).unwrap();
+        let job = JobRequest {
+            protocol: PROTOCOL,
+            job_id: "job".into(),
+            attempt: 1,
+            engine: Engine::Native,
+            module: "module".into(),
+            environment: None,
+            inputs: Vec::new(),
+            inline_input: None,
+            resources: Resources {
+                threads: 1,
+                ram_mb,
+                vram_mb: 0,
+                disk_mb: 0,
+            },
+            timeout_ms: 60_000,
+            lease_ms: 30_000,
+        };
+        let monitor = Monitor::start(false).unwrap();
+        let python = Path::new("python3");
+        let priority = Priority::Normal;
+        let result = run(python, folder.path(), &[], &job, priority, &monitor).await;
+        result.map(|result| result.expect_err("the job must fail"))
+    }
+
+    #[tokio::test]
+    async fn lack_of_memory_is_a_failure_of_the_job_only_if_the_machine_has_it() {
+        // No machine has the second amount.
+        let (some, too_much) = (500, 1 << 40);
+        for code in ["bytearray(1 << 60)", "import os; os.kill(os.getpid(), 9)"] {
+            let failure = fail(code, some).await.unwrap();
+            assert_eq!(failure.reason, FailReason::Exception, "{code}");
+            let error = fail(code, too_much).await.err().unwrap();
+            let kind = error.downcast_ref().map(std::io::Error::kind);
+            assert_eq!(kind, Some(ErrorKind::OutOfMemory), "{error:#}");
+        }
+        // Other errors belong to the job even then.
+        let failure = fail("raise ValueError", too_much).await;
+        assert!(failure.unwrap().error.contains("ValueError"));
     }
 }

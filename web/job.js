@@ -4,7 +4,7 @@
 // `run(address, len) -> answer`, and imports nothing. The answer has the address
 // of the output in its high 32 bits, and the length in its low ones.
 
-onmessage = ({ data: { module, input, shared } }) => {
+onmessage = ({ data: { module, max, input, shared } }) => {
   let memory, alloc, run;
   try {
     ({ memory, alloc, run } = new WebAssembly.Instance(module, {}).exports);
@@ -13,7 +13,8 @@ onmessage = ({ data: { module, input, shared } }) => {
       if (typeof export_ !== "function") throw new Error(`the module does not export \`${name}\``);
     }
   } catch (error) {
-    return postMessage({ invalid: String(error) });
+    // The browser had no memory for the module to start with.
+    return postMessage({ invalid: String(error), refused: error instanceof RangeError });
   }
   const size = () => memory.buffer.byteLength;
   // The page reads the size of a shared memory by itself, while the job runs.
@@ -30,9 +31,23 @@ onmessage = ({ data: { module, input, shared } }) => {
     // Some browsers leave the message out of the stack.
     const text = String(error);
     const stack = error.stack || "";
-    postMessage({ error: stack.includes(text) ? stack : `${text}\n${stack}`, size: size() });
+    const used = size();
+    postMessage({ error: stack.includes(text) ? stack : `${text}\n${stack}`, size: used, refused: !grows(memory, max) });
   }
 };
+
+/**
+ * Whether the browser gives the memory up to `max` pages. It does not say that it
+ * refused some to the module, which then stops with an error like any other.
+ */
+function grows(memory, max) {
+  try {
+    memory.grow(max - memory.buffer.byteLength / 65536);
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 function part(memory, address, len, what) {
   if (address + len > memory.buffer.byteLength) throw new Error(`${what} outside of the memory`);

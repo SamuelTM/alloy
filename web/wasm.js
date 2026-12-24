@@ -35,9 +35,9 @@ function write(value) {
 }
 
 /**
- * Returns the module with a memory that cannot pass `pages` pages. With
- * `shared`, other threads can see that memory, and so its size while the module
- * runs.
+ * Returns the module with a memory that cannot pass `pages` pages, and how many
+ * its memory can have. With `shared`, other threads can see that memory, and so
+ * its size while the module runs.
  */
 export function limit(module, pages, shared) {
   // After the 8 bytes that every module starts with, each section has a number
@@ -63,8 +63,8 @@ export function limit(module, pages, shared) {
     changed.set(module.subarray(0, at));
     changed.set(section, at);
     changed.set(rest, at + section.length);
-    return changed;
+    return { code: changed, max };
   }
   // Without a memory of its own, the module fails when it starts.
-  return module;
+  return { code: module, max: 0 };
 }

@@ -260,7 +260,12 @@ export async function start(settings, log) {
     const key = `${name} ${pages} ${share}`;
     if (!compiled.has(key)) {
       if (compiled.size >= MAX_MODULES) compiled.clear();
-      compiled.set(key, (async () => WebAssembly.compile(limit(code, pages, share)))());
+      const compiling = (async () => {
+        const { code: limited, max } = limit(code, pages, share);
+        return { module: await WebAssembly.compile(limited), max };
+      })();
+      compiling.catch(() => compiled.delete(key));
+      compiled.set(key, compiling);
     }
     return compiled.get(key);
   }
@@ -270,19 +275,22 @@ export async function start(settings, log) {
     const { job } = run;
     const ram = job.resources.ram_mb;
     const pages = Math.min(ram * 16, 65536);
+    // Another node may have the memory, and this one may have it later.
+    const refused = (error) => rejected(`this browser did not give the job its ${ram} MB of RAM: ${error}`, true);
     const over = () => failed("RESOURCE_LIMIT_EXCEEDED", `needed more than the ${ram} MB of RAM that it declared`);
     // A browser may refuse a shared memory. Then the module runs without one.
     for (let share = shared; ; share = false) {
       let message;
       try {
-        const module = await compile(job.module, code, pages, share);
-        message = run.done ? { invalid: "stopped" } : await inThread(run, module, input, share);
+        const { module, max } = await compile(job.module, code, pages, share);
+        message = run.done ? { invalid: "stopped" } : await inThread(run, module, max, input, share);
       } catch (error) {
         if (error instanceof OverLimit) return over();
-        message = { invalid: String(error) };
+        message = { invalid: String(error), refused: error instanceof RangeError };
       }
       if (message.invalid) {
         if (share) continue;
+        if (message.refused) return refused(message.invalid);
         return failed("EXCEPTION", `invalid module: ${message.invalid}`);
       }
       if (shared && !share) {
@@ -293,15 +301,17 @@ export async function start(settings, log) {
       if (message.output) return message.output;
       // shortcut: a browser does not say that it refused a growth, so only a job
       // that stopped with its memory full counts as over the limit. One that
-      // asked for a lot at once counts as an exception. Count the refusals if
-      // that matters, by rewriting the `memory.grow` of the module.
+      // asked for a lot at once counts as an exception, and one that stopped for
+      // another reason counts as refused if the browser is short of memory. Count
+      // the refusals if that matters, by rewriting the `memory.grow` of the module.
       if (message.size >= pages * PAGE) return over();
+      if (message.refused) return refused(message.error);
       return failed("EXCEPTION", `${message.error}\nmemory in use: ${megabytes(message.size)} of ${ram} MB`);
     }
   }
 
   /** Runs the module in a new thread. Returns the last message of that thread. */
-  function inThread(run, module, input, share) {
+  function inThread(run, module, max, input, share) {
     const thread = new Worker(new URL("./job.js", import.meta.url));
     let timer;
     const last = new Promise((resolve) => {
@@ -317,7 +327,7 @@ export async function start(settings, log) {
     });
     run.thread = thread;
     // The input moves to the thread, unless the module may run again without sharing.
-    thread.postMessage({ module, input, shared: share }, share ? [] : [input.buffer]);
+    thread.postMessage({ module, max, input, shared: share }, share ? [] : [input.buffer]);
     return last.finally(() => {
       clearTimeout(timer);
       thread.terminate();

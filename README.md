@@ -347,8 +347,9 @@ batch = cluster.map("report.py", inputs, copies=False)
 ```
 
 **When things go wrong.** A job that fails, runs out of time or loses its machine is
-tried up to three times, on another machine if there is one. A job that uses more
-memory than it declared fails at once. If no machine can take it, it waits, and
+tried up to three times, on another machine if there is one. A machine that has no
+memory left for a job gives it back, which does not count as a try. A job that uses
+more memory than it declared fails at once. If no machine can take it, it waits, and
 alloy tells you why. When your script stops, its jobs stop too.
 
 ## Working on alloy

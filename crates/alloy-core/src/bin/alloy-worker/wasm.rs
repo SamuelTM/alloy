@@ -20,7 +20,7 @@ use tokio::sync::oneshot;
 use wasmtime::{Config, Engine, Instance, Module, ResourceLimiter, Store, UpdateDeadline};
 
 use crate::config::Priority;
-use crate::process::{Failure, MAX_ERROR_CHARS, last_chars};
+use crate::process::{Failure, MAX_ERROR_CHARS, last_chars, out_of_memory};
 
 /// How often a running module checks whether it must stop.
 const TICK: Duration = Duration::from_millis(100);
@@ -50,6 +50,10 @@ pub struct Run {
 struct Limits {
     max_bytes: usize,
     exceeded: bool,
+    /// Whether the job and the module allow the growth that is being tried.
+    allowed: bool,
+    /// Whether the system did not give memory that they allow.
+    refused: bool,
 }
 
 impl ResourceLimiter for Limits {
@@ -57,11 +61,18 @@ impl ResourceLimiter for Limits {
         &mut self,
         _: usize,
         desired: usize,
-        _: Option<usize>,
+        maximum: Option<usize>,
     ) -> wasmtime::Result<bool> {
         let fits = desired <= self.max_bytes;
         self.exceeded |= !fits;
+        self.allowed = fits && maximum.is_none_or(|maximum| desired <= maximum);
         Ok(fits)
+    }
+
+    fn memory_grow_failed(&mut self, _: wasmtime::Error) -> wasmtime::Result<()> {
+        // A growth past what any module can have comes here without being tried.
+        self.refused |= std::mem::take(&mut self.allowed);
+        Ok(())
     }
 
     fn table_growing(
@@ -136,6 +147,8 @@ impl Wasm {
         let limits = Limits {
             max_bytes: usize::try_from(run.ram_mb << 20).unwrap_or(usize::MAX),
             exceeded: false,
+            allowed: false,
+            refused: false,
         };
         let mut store = Store::new(&self.engine, limits);
         store.limiter(|limits| limits);
@@ -166,6 +179,8 @@ impl Wasm {
                 FailReason::Timeout,
                 format!("ran for more than {:?}", run.timeout),
             )
+        } else if store.data().refused {
+            Err(out_of_memory(run.ram_mb, &format!("{error:#}")))
         } else {
             fail(FailReason::Exception, format!("{error:#}"))
         }
@@ -249,6 +264,16 @@ mod tests {
 
     /// A module that returns its input, after running `body`.
     async fn run(body: &str, ram_mb: u64, timeout: Duration) -> Result<Vec<u8>, Failure> {
+        let wasm = Wasm::start().unwrap();
+        run_on(wasm, body, ram_mb, timeout).await.unwrap()
+    }
+
+    async fn run_on(
+        wasm: Arc<Wasm>,
+        body: &str,
+        ram_mb: u64,
+        timeout: Duration,
+    ) -> Result<Result<Vec<u8>, Failure>> {
         let text = format!(
             r#"(module
                 {body}
@@ -270,8 +295,8 @@ mod tests {
             timeout,
             priority: Priority::Low,
         };
-        let result = Wasm::start().unwrap().run(run).await.unwrap();
-        result.map(|()| std::fs::read(folder.path().join("output")).unwrap())
+        let result = wasm.run(run).await?;
+        Ok(result.map(|()| std::fs::read(folder.path().join("output")).unwrap()))
     }
 
     const MEMORY: &str = r#"(memory (export "memory") 1)"#;
@@ -313,6 +338,31 @@ mod tests {
             .err()
             .unwrap();
         assert_eq!(failure.reason, FailReason::ResourceLimitExceeded);
+    }
+
+    #[tokio::test]
+    async fn memory_that_the_machine_refuses_is_not_a_failure_of_the_job() {
+        // This engine has 1 MB for each memory, like a machine without more.
+        let mut config = Config::new();
+        config.epoch_interruption(true);
+        config.memory_may_move(false).memory_reservation(1 << 20);
+        config.memory_reservation_for_growth(0);
+        let engine = Engine::new(&config).unwrap();
+        let wasm = Arc::new(Wasm {
+            engine,
+            modules: Mutex::default(),
+        });
+        let grow =
+            "(if (i32.eq (memory.grow (i32.const 100)) (i32.const -1)) (then (unreachable)))";
+        let body = format!("{MEMORY} (func $body {grow})");
+        let error = run_on(wasm, &body, 100, LONG).await.err().unwrap();
+        let kind = error.downcast_ref().map(std::io::Error::kind);
+        assert_eq!(kind, Some(std::io::ErrorKind::OutOfMemory), "{error:#}");
+
+        // Here the module itself does not allow more than 2 pages.
+        let body = format!(r#"(memory (export "memory") 1 2) (func $body {grow})"#);
+        let failure = run(&body, 100, LONG).await.err().unwrap();
+        assert_eq!(failure.reason, FailReason::Exception);
     }
 
     #[tokio::test]
