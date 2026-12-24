@@ -242,6 +242,7 @@ impl Cluster {
             inputs,
             inline_input,
             resources: options.resources,
+            declared_mb: None,
             timeout_ms: options.timeout.as_millis() as u64,
             lease_ms: options.lease.as_millis() as u64,
         };

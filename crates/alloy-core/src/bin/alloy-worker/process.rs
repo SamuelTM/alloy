@@ -309,6 +309,7 @@ mod tests {
                 vram_mb: 0,
                 disk_mb: 0,
             },
+            declared_mb: None,
             timeout_ms: 60_000,
             lease_ms: 30_000,
         };

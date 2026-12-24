@@ -283,6 +283,12 @@ at a time: with two, idle workers take up to 10 seconds to notice a new batch.
 machines can take it. A job that goes over its memory is stopped, and so is one
 that goes over its GPU memory. The rest is only reserved, so be honest about it.
 
+WebAssembly jobs correct this by themselves. Once five jobs of a batch have ended and
+used about the same memory, the others get what those used and a tenth more on the
+machines that do not have all of `ram_mb` for each thread, so that more of them fit. A
+job that needs more than that starts again with all of its `ram_mb`, and this does not
+count as a try.
+
 **Use a GPU.** A machine gives its GPU when its settings have a `[limits.gpu]`
 section. Ask for one with `vram_mb=4000`, and alloy sends the job to a machine with
 that much GPU memory free. Other jobs do not see NVIDIA and AMD cards.

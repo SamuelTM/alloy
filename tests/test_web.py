@@ -6,6 +6,7 @@ Without Chrome or the package playwright, these tests are skipped.
 import re
 import subprocess
 import threading
+import time
 
 import alloy
 import pytest
@@ -75,6 +76,13 @@ def wait_for(page, action):
     if "error" in outcome:
         raise outcome["error"]
     return outcome["value"]
+
+
+def wait_until(ready, seconds=10):
+    deadline = time.monotonic() + seconds
+    while not ready():
+        assert time.monotonic() < deadline, "timed out"
+        time.sleep(0.05)
 
 
 @pytest.fixture
@@ -190,6 +198,56 @@ def test_job_runs_where_a_shared_memory_cannot_grow(page, start_browser_worker, 
     playwright.expect(page.locator("#log")).to_contain_text("its size is only known when the job ends")
     assert wait_for(page, lambda: [int(count) for count in counts]) == [95, 73]
     playwright.expect(page.locator("#finished")).to_have_text("2 done, 0 failed")
+
+
+def test_browser_waits_until_it_has_room_for_what_others_used(
+    page, start_browser_worker, cluster, fractal
+):
+    # A browser of 32 bits runs out of addresses. This one says so while it is `full`.
+    page.evaluate(
+        """() => {
+            window.full = true;
+            window.ArrayBuffer = new Proxy(ArrayBuffer, {
+                construct(target, [size, options]) {
+                    if (options && full) throw new RangeError("no addresses");
+                    return new target(size, options);
+                },
+            });
+        }"""
+    )
+    free = [0]
+
+    def read(message):
+        if found := re.search(rb'"free":{[^}]*"ram_mb":(\d+)', message):
+            free.append(int(found[1]))
+
+    page.on("websocket", lambda socket: socket.on("framesent", read))
+    start_browser_worker(threads=2)
+    # One job that does not end, five that use 2 MB, and one that gets what those used.
+    endless = b"1 1 0 0 1 1 60000 1000"
+    tiles = [endless] + [b"1 1 0 0 1 1 1 0"] * 5 + [endless]
+    # The batch only lives while something holds it.
+    batch = cluster.map(fractal, tiles, ram_mb=16)
+    said = "no room for the memory of the job to grow to 3 MB: the other jobs of this page use it"
+    playwright.expect(page.locator("#log")).to_contain_text(said)
+    # From now on it only asks for smaller ones, and the first job goes on.
+    wait_for(page, lambda: wait_until(lambda: free[-1] == 2))
+    playwright.expect(page.locator("#finished")).to_have_text("5 done, 1 failed")
+    playwright.expect(page.locator("#jobs")).to_have_text("1")
+    page.evaluate("full = false")
+    wait_for(page, lambda: wait_until(lambda: free[-1] > 900))
+
+
+@pytest.mark.parametrize("ram_mb, said", [(16, "6 done, 1 failed"), (32, "6 done, 0 failed")])
+def test_job_that_outgrows_what_others_used_in_a_browser_gets_all_it_declared(
+    page, start_browser_worker, cluster, fractal, ram_mb, said
+):
+    start_browser_worker(threads=2, ram_mb=ram_mb)
+    # Five tiles of one pixel, and one that asks for 12 MB at once.
+    tiles = [b"1 1 0 0 1 1 1 0"] * 5 + [b"1 1 0 0 2000 2000 1 0"]
+    batch = cluster.map(fractal, tiles, ram_mb=16)
+    assert wait_for(page, lambda: [len(tile) for tile in batch]) == [3] * 5 + [12_000_000]
+    playwright.expect(page.locator("#finished")).to_have_text(said)
 
 
 def test_browser_only_takes_what_its_owner_gives(start_browser_worker, cluster, primes, wait_for_error):

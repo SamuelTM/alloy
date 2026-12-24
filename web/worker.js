@@ -91,8 +91,13 @@ export async function start(settings, log) {
   /** Changes every time the worker starts. */
   const session = crypto.randomUUID();
   const limits = { threads: settings.max_threads, ram_mb: settings.max_ram_mb, vram_mb: 0, disk_mb: DISK_MB };
-  /** Each has `job`, and while its module runs: `thread`, `memory` and `size`. */
+  /**
+   * Each has `job`, `crowded` if the browser has no room for it, `starting` until its
+   * module has its memory, and while the module runs: `thread`, `memory` and `size`.
+   */
   const running = new Set();
+  /** The MB of the last job, if it got what others like it used instead of what it declared. */
+  let known = 0;
   /** Code of the latest batches by object name, as downloaded and as compiled. */
   const modules = new Map();
   const compiled = new Map();
@@ -114,7 +119,11 @@ export async function start(settings, log) {
       const job = await askForJob();
       if (stopped) break;
       if (job) {
-        const run = { job, size: 0 };
+        const ram = job.resources.ram_mb;
+        known = job.declared_mb ? ram : 0;
+        // A job that runs alone has no room to wait for.
+        const crowded = !hasRoom(ram) && known > 0 && running.size > 0;
+        const run = { job, crowded, starting: !crowded, size: 0 };
         running.add(run);
         handle(run).finally(() => {
           running.delete(run);
@@ -130,6 +139,28 @@ export async function start(settings, log) {
     }
   }
 
+  /**
+   * Whether the browser has blocks of addresses for the memories of jobs of these MB,
+   * besides those of the jobs that are starting. This uses no RAM, and makes a
+   * browser that has no such blocks free the memory of the jobs that ended.
+   */
+  function hasRoom(...sizes) {
+    // An older browser would keep the blocks.
+    if (!ArrayBuffer.prototype.transferToFixedLength) return true;
+    const starting = [...running].filter((run) => run.starting).map((run) => run.job.resources.ram_mb);
+    const blocks = [];
+    try {
+      for (const size of [...starting, ...sizes]) {
+        blocks.push(new ArrayBuffer(0, { maxByteLength: size * 2 ** 20 }));
+      }
+      return true;
+    } catch {
+      return false;
+    } finally {
+      for (const block of blocks) block.transferToFixedLength(0);
+    }
+  }
+
   /** Returns nothing when there is no job that fits or no master to answer. */
   async function askForJob() {
     const free = { ...limits };
@@ -137,6 +168,9 @@ export async function start(settings, log) {
       free.threads = Math.max(free.threads - job.resources.threads, 0);
       free.ram_mb = Math.max(free.ram_mb - job.resources.ram_mb, 0);
     }
+    // A job uses what others like it used. Without a block for all of it, the browser
+    // starts it in a smaller one, and the job stops long after, when it needs more.
+    if (known && running.size && !hasRoom(known)) free.ram_mb = Math.min(free.ram_mb, known - 1);
     const request = {
       protocol: PROTOCOL,
       worker: settings.name,
@@ -148,7 +182,15 @@ export async function start(settings, log) {
     };
     try {
       const answer = await client.request(subject("work"), JSON.stringify(request), { timeout: REQUEST_WAIT });
-      return answer.json();
+      const job = answer.json();
+      // With less, more jobs may fit. If each free thread has room for all that the job
+      // declared, that only makes it start again when it needs more.
+      const all = Array(free.threads).fill(job?.declared_mb);
+      if (job?.declared_mb * free.threads <= free.ram_mb && hasRoom(...all)) {
+        job.resources.ram_mb = job.declared_mb;
+        delete job.declared_mb;
+      }
+      return job;
     } catch {
       return null;
     }
@@ -233,14 +275,17 @@ export async function start(settings, log) {
       moduleOf(job.module),
       inline === null ? load(job.inputs[0]) : fromText(inline),
     ]);
-    const output = await execute(run, code, input);
-    if (!(output instanceof Uint8Array)) return output;
-    if (output.length <= INLINE_LIMIT) return { status: "SUCCESS", output: "", data: toText(output) };
+    const result = await execute(run, code, input);
+    if (!result.output) return result;
+    const { output, size } = result;
+    // The memory of a module never shrinks, so this is the most that it had.
+    const success = { status: "SUCCESS", used_mb: Math.ceil(size / 2 ** 20) };
+    if (output.length <= INLINE_LIMIT) return { ...success, output: "", data: toText(output) };
     if (guest) return rejected("the output is too big for a guest, which sends it inside the message", false);
     // Each attempt has its own name, so a slow worker cannot replace an output.
     const name = `${job.job_id}/output-${job.attempt}`;
     await outputs.putBlob({ name }, output);
-    return { status: "SUCCESS", output: name };
+    return { ...success, output: name };
   }
 
   /** All jobs of a batch have the same code, so it is only downloaded for the first. */
@@ -270,7 +315,7 @@ export async function start(settings, log) {
     return compiled.get(key);
   }
 
-  /** Returns the output of the module, or how the job failed. */
+  /** Returns the output of the module and the size of its memory, or how the job failed. */
   async function execute(run, code, input) {
     const { job } = run;
     const ram = job.resources.ram_mb;
@@ -278,7 +323,8 @@ export async function start(settings, log) {
     // Another node may have the room, and this one may have it later.
     const refused = (error) =>
       rejected(`this browser has no room for the memory of the job to grow to ${ram} MB: ${error}`, true);
-    const over = () => failed("RESOURCE_LIMIT_EXCEEDED", `needed more than the ${ram} MB of RAM that it declared`);
+    const over = () => failed("RESOURCE_LIMIT_EXCEEDED", `needed more than the ${ram} MB of RAM that it had`);
+    if (run.crowded) return refused("the other jobs of this page use it");
     // A browser may refuse a shared memory, or leave it no room to grow: it cannot
     // move, and a browser of 32 bits runs out of addresses long before the device
     // runs out of RAM. Then the module runs without one.
@@ -301,7 +347,7 @@ export async function start(settings, log) {
         log("this browser does not share the memory of a job, so its size is only known when the job ends");
       }
       if (message.timeout) return failed("TIMEOUT", `ran for more than ${job.timeout_ms / 1000}s`);
-      if (message.output) return message.output;
+      if (message.output) return message;
       // shortcut: a browser does not say that it refused a growth, so only a job
       // that stopped with its memory full counts as over the limit. One that
       // asked for a lot at once counts as an exception, and one that stopped for
@@ -321,6 +367,7 @@ export async function start(settings, log) {
       timer = setTimeout(() => resolve({ timeout: true }), run.job.timeout_ms);
       thread.onmessage = ({ data }) => {
         if (!("started" in data)) return resolve(data);
+        run.starting = false;
         run.size = data.started;
         run.memory = data.memory;
       };

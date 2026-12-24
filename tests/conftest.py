@@ -157,14 +157,24 @@ def cluster():
     return alloy.connect(MASTER_ACCESS)
 
 
-@pytest.fixture(scope="session")
-def primes():
-    """Builds the example job that is written in Rust."""
-    folder = ROOT / "examples/primes"
+def build(example: str) -> Path:
+    """Builds an example job that is written in Rust."""
+    folder = ROOT / "examples" / example
     target = "wasm32-unknown-unknown"
     command = ["cargo", "build", "--quiet", "--release", "--target", target]
     subprocess.run(command, cwd=folder, check=True)
-    return folder / "target" / target / "release/primes.wasm"
+    return folder / "target" / target / f"release/{example}.wasm"
+
+
+@pytest.fixture(scope="session")
+def primes():
+    return build("primes")
+
+
+@pytest.fixture(scope="session")
+def fractal():
+    """A job that uses 3 bytes of memory for each pixel of its tile."""
+    return build("fractal")
 
 
 @pytest.fixture

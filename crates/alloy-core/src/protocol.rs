@@ -212,10 +212,24 @@ pub struct JobRequest {
     pub inline_input: Option<String>,
     /// What the job needs. The worker stops a job that uses more memory.
     pub resources: Resources,
+    /// The RAM that the job declared, if `resources` has less because jobs like it
+    /// use less. If the job needs more, it runs again with this. A worker that has room
+    /// for it may give it at once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub declared_mb: Option<u64>,
     /// Maximum execution time.
     pub timeout_ms: u64,
     /// The job goes to another worker after this long without a heartbeat.
     pub lease_ms: u64,
+}
+
+impl JobRequest {
+    pub fn declared(&self) -> Resources {
+        Resources {
+            ram_mb: self.declared_mb.unwrap_or(self.resources.ram_mb),
+            ..self.resources
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -258,6 +272,9 @@ pub enum Outcome {
         /// A small output, as text.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         data: Option<String>,
+        /// The most RAM that the job had, if the worker knows it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        used_mb: Option<u64>,
     },
     /// The job is to blame.
     Failed { reason: FailReason, error: String },
@@ -276,7 +293,8 @@ pub enum FailReason {
     Exception,
     /// The job ran for longer than it declared. It is not tried again.
     Timeout,
-    /// The job used more than it declared. It would do so on any node.
+    /// The job needed more than it had. If that was all that it declared, it would
+    /// do so on any node.
     ResourceLimitExceeded,
 }
 

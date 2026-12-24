@@ -115,10 +115,11 @@ impl Wasm {
         }))
     }
 
-    /// Runs a module with the input file, and writes the output file.
+    /// Runs a module with the input file, and writes the output file. Returns the
+    /// most RAM that the module had, in MB.
     ///
     /// The outer error means that this machine could not run the job at all.
-    pub async fn run(self: &Arc<Self>, run: Run) -> Result<Result<(), Failure>> {
+    pub async fn run(self: &Arc<Self>, run: Run) -> Result<Result<u64, Failure>> {
         let stopped = Arc::new(AtomicBool::new(false));
         // Dropping this future does not stop the thread by itself.
         let _stop = StopOnDrop(stopped.clone());
@@ -134,7 +135,7 @@ impl Wasm {
         receiver.await.context("the module crashed the thread")?
     }
 
-    fn run_here(&self, run: &Run, stopped: Arc<AtomicBool>) -> Result<Result<(), Failure>> {
+    fn run_here(&self, run: &Run, stopped: Arc<AtomicBool>) -> Result<Result<u64, Failure>> {
         let fail = |reason, error: String| {
             let error = last_chars(&error, MAX_ERROR_CHARS);
             Ok(Err(Failure { reason, error }))
@@ -161,18 +162,16 @@ impl Wasm {
             Ok(UpdateDeadline::Continue(1))
         });
 
-        let Err(error) = execute(&mut store, &module, &run.input, &run.output) else {
-            return Ok(Ok(()));
+        let error = match execute(&mut store, &module, &run.input, &run.output) {
+            Ok(used_mb) => return Ok(Ok(used_mb)),
+            Err(error) => error,
         };
         // Errors of the disk are problems of this node. The others come from the module.
         if error.is::<std::io::Error>() {
             return Err(error);
         }
         if store.data().exceeded {
-            let error = format!(
-                "needed more than the {} MB of RAM that it declared",
-                run.ram_mb
-            );
+            let error = format!("needed more than the {} MB of RAM that it had", run.ram_mb);
             fail(FailReason::ResourceLimitExceeded, error)
         } else if Instant::now() >= deadline {
             fail(
@@ -204,7 +203,7 @@ impl Wasm {
     }
 }
 
-fn execute(store: &mut Store<Limits>, module: &Module, input: &Path, output: &Path) -> Result<()> {
+fn execute(store: &mut Store<Limits>, module: &Module, input: &Path, output: &Path) -> Result<u64> {
     let mut file = File::open(input)?;
     let len = file.metadata()?.len();
     let len = u32::try_from(len)
@@ -231,7 +230,8 @@ fn execute(store: &mut Store<Limits>, module: &Module, input: &Path, output: &Pa
         output,
         data.context("`run` returned an output outside of the memory")?,
     )?;
-    Ok(())
+    // The memory of a module never shrinks.
+    Ok((memory.data_size(&store) as u64).div_ceil(1 << 20))
 }
 
 fn part(memory: &mut [u8], address: u32, len: u32) -> Option<&mut [u8]> {
@@ -262,8 +262,9 @@ fn lower_priority() {
 mod tests {
     use super::*;
 
-    /// A module that returns its input, after running `body`.
-    async fn run(body: &str, ram_mb: u64, timeout: Duration) -> Result<Vec<u8>, Failure> {
+    /// A module that returns its input, after running `body`. Also returns the MB
+    /// that it had.
+    async fn run(body: &str, ram_mb: u64, timeout: Duration) -> Result<(Vec<u8>, u64), Failure> {
         let wasm = Wasm::start().unwrap();
         run_on(wasm, body, ram_mb, timeout).await.unwrap()
     }
@@ -273,7 +274,7 @@ mod tests {
         body: &str,
         ram_mb: u64,
         timeout: Duration,
-    ) -> Result<Result<Vec<u8>, Failure>> {
+    ) -> Result<Result<(Vec<u8>, u64), Failure>> {
         let text = format!(
             r#"(module
                 {body}
@@ -296,7 +297,12 @@ mod tests {
             priority: Priority::Low,
         };
         let result = wasm.run(run).await?;
-        Ok(result.map(|()| std::fs::read(folder.path().join("output")).unwrap()))
+        Ok(result.map(|used_mb| {
+            (
+                std::fs::read(folder.path().join("output")).unwrap(),
+                used_mb,
+            )
+        }))
     }
 
     const MEMORY: &str = r#"(memory (export "memory") 1)"#;
@@ -305,7 +311,8 @@ mod tests {
     #[tokio::test]
     async fn gives_the_input_and_takes_the_output() {
         let body = format!("{MEMORY} (func $body)");
-        assert_eq!(run(&body, 1, LONG).await.ok().unwrap(), b"hello");
+        let (output, used_mb) = run(&body, 1, LONG).await.ok().unwrap();
+        assert_eq!((&output[..], used_mb), (&b"hello"[..], 1));
     }
 
     #[tokio::test]
@@ -329,7 +336,7 @@ mod tests {
         let grow =
             "(if (i32.eq (memory.grow (i32.const 1024)) (i32.const -1)) (then (unreachable)))";
         let body = format!("{MEMORY} (func $body {grow})");
-        assert!(run(&body, 100, LONG).await.is_ok());
+        assert_eq!(run(&body, 100, LONG).await.ok().unwrap().1, 65);
         let failure = run(&body, 10, LONG).await.err().unwrap();
         assert_eq!(failure.reason, FailReason::ResourceLimitExceeded);
         // The first 64 KB already count.

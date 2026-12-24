@@ -179,10 +179,19 @@ impl Worker {
         };
         let body = serde_json::to_vec(&request).expect("requests are valid JSON");
         let message = self.client.request(WORK_SUBJECT, body.into()).await.ok()?;
-        serde_json::from_slice(&message.payload).unwrap_or_else(|error| {
-            log(format!("ignoring an invalid job: {error}"));
-            None
-        })
+        let job: Option<JobRequest> =
+            serde_json::from_slice(&message.payload).unwrap_or_else(|error| {
+                log(format!("ignoring an invalid job: {error}"));
+                None
+            });
+        let mut job = job?;
+        // With less, more jobs may fit. If each free thread has room for all that the job
+        // declared, that only makes it start again when it needs more.
+        let declared = job.declared();
+        if declared.ram_mb * u64::from(free.threads) <= free.ram_mb {
+            job.resources = declared;
+        }
+        Some(job)
     }
 
     /// Runs the job while keeping its lease, and reports how it went.
@@ -327,7 +336,7 @@ impl Worker {
                 timeout: Duration::from_millis(job.timeout_ms),
                 priority,
             };
-            self.wasm.run(run).await
+            self.wasm.run(run).await.map(|result| result.map(Some))
         } else {
             tokio::fs::write(folder.path().join("job_module.py"), &*module).await?;
             let mut environment = None;
@@ -346,7 +355,9 @@ impl Worker {
                 None => &self.config.engines.native.python,
             };
             let monitor = &self.monitor;
-            process::run(python, folder.path(), &inputs, job, priority, monitor).await
+            let result = process::run(python, folder.path(), &inputs, job, priority, monitor);
+            // The monitor only looks at a process now and then, and may miss its most.
+            result.await.map(|result| result.map(|()| None))
         };
         let result = match result {
             Ok(result) => result,
@@ -357,12 +368,15 @@ impl Worker {
                 return Ok(rejected(error, transient));
             }
         };
-        if let Err(failure) = result {
-            return Ok(Outcome::Failed {
-                reason: failure.reason,
-                error: failure.error,
-            });
-        }
+        let used_mb = match result {
+            Ok(used_mb) => used_mb,
+            Err(failure) => {
+                return Ok(Outcome::Failed {
+                    reason: failure.reason,
+                    error: failure.error,
+                });
+            }
+        };
 
         // Each attempt has its own name, so a slow worker cannot replace an output.
         let name = format!("{}/output-{}", job.job_id, job.attempt);
@@ -372,12 +386,14 @@ impl Worker {
             return Ok(Outcome::Success {
                 output: String::new(),
                 data: Some(to_text(&tokio::fs::read(output).await?)),
+                used_mb,
             });
         }
         put_file(&self.stores.outputs, &name, &output).await?;
         Ok(Outcome::Success {
             output: name,
             data: None,
+            used_mb,
         })
     }
 
