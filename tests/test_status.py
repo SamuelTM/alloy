@@ -82,8 +82,9 @@ def test_idle_workers_do_not_wait_for_it(cluster, module, start_worker, state):
     start_worker()
     state(lambda state: any(worker["online"] for worker in state["workers"]))
     path = module(ECHO)
-    for _ in range(3):
-        time.sleep(1)
+    # The worker asks twice a second. Some of these batches start just after it asked.
+    for pause in (0.6, 0.7, 0.9, 1, 0.65, 0.95):
+        time.sleep(pause)
         start = time.monotonic()
         assert list(cluster.map(path, [b"x"])) == [b"x"]
         # Without an answer, a worker only asks again after 10 seconds.

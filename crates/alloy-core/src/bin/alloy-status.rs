@@ -546,8 +546,7 @@ async fn listen(client: Client, watch: Arc<Mutex<Watch>>) {
 // shortcut: two of these programs take each other for a master, and the workers
 // wait again. Let masters and workers publish their state if that matters.
 async fn answer_when_idle(client: Client, watch: Arc<Mutex<Watch>>, reply: Subject) {
-    // This asks at once if it can. A master that comes between the worker and this
-    // question did not hear the worker, but would answer the question.
+    // This asks at once if it can, since a master may come in the meantime.
     let master = watch.lock().unwrap().master;
     if master.is_some_and(|at| at.elapsed() < MASTER_TIMEOUT) {
         tokio::time::sleep(MASTER_WAIT).await;
@@ -558,7 +557,9 @@ async fn answer_when_idle(client: Client, watch: Arc<Mutex<Watch>>, reply: Subje
         if !watch.asked.contains_key(&*reply) {
             return;
         }
-        let asked = Asked::Master { waiting: reply };
+        let asked = Asked::Master {
+            waiting: reply.clone(),
+        };
         watch
             .asked
             .insert(question.clone(), (asked, Instant::now()));
@@ -577,8 +578,18 @@ async fn answer_when_idle(client: Client, watch: Arc<Mutex<Watch>>, reply: Subje
     };
     let request = serde_json::to_vec(&request).expect("requests are valid JSON");
     let _ = client
-        .publish_with_reply(WORK_SUBJECT, question, request.into())
+        .publish_with_reply(WORK_SUBJECT, question.clone(), request.into())
         .await;
+    // A master that came between the worker and the question answers only the
+    // question. One that heard the worker answers it first.
+    tokio::time::sleep(MASTER_WAIT).await;
+    let unheard = {
+        let mut watch = watch.lock().unwrap();
+        !watch.asked.contains_key(&*question) && watch.asked.remove(&*reply).is_some()
+    };
+    if unheard {
+        let _ = client.publish(reply, "null".into()).await;
+    }
 }
 
 /// Reads which guests get no jobs. Returns whether there is such a list.
