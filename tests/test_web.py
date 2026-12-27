@@ -182,6 +182,20 @@ def test_browser_without_memory_gives_the_job_back(
     small.close()
 
 
+def test_browser_that_starts_no_thread_gives_the_job_back(
+    page, start_browser_worker, start_worker, cluster, primes
+):
+    # As when the browser has no memory for one more thread.
+    page.route("**/job.js", lambda route: route.abort())
+    start_browser_worker()
+    batch = cluster.map(primes, [b"0 500"], ram_mb=16)
+    said = "rejected: this browser could not start the thread of the job"
+    playwright.expect(page.locator("#log")).to_contain_text(said)
+    start_worker(native=False)
+    assert wait_for(page, lambda: next(batch)) == b"95"
+    assert batch.worker == "worker-0"
+
+
 def test_job_runs_where_a_shared_memory_cannot_grow(page, start_browser_worker, cluster, primes):
     # Chrome of 32 bits may give a shared memory only the room that it starts with.
     def leave_no_room(route):

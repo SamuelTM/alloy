@@ -337,7 +337,12 @@ export async function start(settings, log) {
         if (error instanceof OverLimit) return over();
         message = { invalid: String(error), refused: error instanceof RangeError };
       }
-      if (share && (message.invalid || message.refused)) continue;
+      if (share && (message.invalid || message.refused || message.unstarted)) continue;
+      // The job did not run, so it does not lose an attempt. Without this, a
+      // browser that starts no thread fails every job of the batch in seconds.
+      if (message.unstarted) {
+        return rejected(`this browser could not start the thread of the job: ${message.unstarted}`, true);
+      }
       if (message.invalid) {
         if (message.refused) return refused(message.invalid);
         return failed("EXCEPTION", `invalid module: ${message.invalid}`);
@@ -363,16 +368,22 @@ export async function start(settings, log) {
   function inThread(run, module, max, input, share) {
     const thread = new Worker(new URL("./job.js", import.meta.url));
     let timer;
+    let began = false;
     const last = new Promise((resolve) => {
       timer = setTimeout(() => resolve({ timeout: true }), run.job.timeout_ms);
       thread.onmessage = ({ data }) => {
         if (!("started" in data)) return resolve(data);
+        began = true;
         run.starting = false;
         run.size = data.started;
         run.memory = data.memory;
       };
-      // The thread could not start, or could not send the shared memory.
-      thread.onerror = (event) => resolve({ invalid: event.message || "the thread of the job failed" });
+      // The thread could not start, or could not send the shared memory. A browser
+      // gives no reason when it has no memory for the thread or cannot load its code.
+      thread.onerror = (event) => {
+        const error = event.message || "the browser gave no reason";
+        resolve(began ? { invalid: error } : { unstarted: error });
+      };
       thread.onmessageerror = () => resolve({ invalid: "the thread of the job sent what the page cannot read" });
     });
     run.thread = thread;
