@@ -18,6 +18,9 @@ const MAX_ATTEMPTS: u32 = 3;
 const REFUSAL_TIME: Duration = Duration::from_secs(10 * 60);
 /// The same, when the cause of the refusal may be gone soon.
 const RETRY_TIME: Duration = Duration::from_secs(15);
+/// How much longer than the time limit of a job a guest may have it, since it downloads
+/// what the job needs first.
+const GUEST_EXTRA_TIME: Duration = Duration::from_secs(5 * 60);
 /// A worker that has not asked for work for this long is considered gone.
 const WORKER_TIMEOUT: Duration = Duration::from_secs(10);
 /// How many kinds of job have their running times and sizes kept, and how many of each.
@@ -115,6 +118,12 @@ impl Job {
 
     fn needs(&self, object: &str) -> bool {
         self.request.module == object || self.request.inputs.iter().any(|input| input == object)
+    }
+
+    /// Whether a run took longer than its worker lets it. A guest may not stop it.
+    fn overdue(&self, started: Option<Instant>, now: Instant) -> bool {
+        let limit = Duration::from_millis(self.request.timeout_ms) + GUEST_EXTRA_TIME;
+        started.is_some_and(|started| now.saturating_duration_since(started) > limit)
     }
 
     fn lease_end(&self, now: Instant) -> Instant {
@@ -861,8 +870,14 @@ impl Queue {
             return Some(true);
         }
         if let Some(second) = self.seconds.get_mut(&heartbeat.job_id) {
+            let late = |job: &Job| second.guest.is_some() && job.overdue(Some(second.started), now);
             let wanted = |job: &Job| !job.sender.is_closed();
-            if self.jobs.get(&second.job).is_some_and(wanted) {
+            let job = self.jobs.get(&second.job).filter(|job| wanted(job));
+            // Its lease ends soon, like the one of a worker that went silent.
+            if job.is_some_and(late) {
+                return Some(false);
+            }
+            if job.is_some() {
                 second.deadline = now + second.lease;
                 return Some(true);
             }
@@ -875,7 +890,8 @@ impl Queue {
             self.jobs.remove(&heartbeat.job_id);
             return Some(false);
         }
-        let wanted = job.request.attempt == heartbeat.attempt && job.deadline.is_some();
+        let late = job.guest.is_some() && job.overdue(job.started, now);
+        let wanted = job.request.attempt == heartbeat.attempt && job.deadline.is_some() && !late;
         if wanted {
             job.deadline = Some(job.lease_end(now));
         }
@@ -1550,6 +1566,27 @@ mod tests {
         assert_ne!(other.job_id, job.job_id);
         let request = queue.hand_out(&mine, None, now, false).unwrap();
         assert_eq!(request.job_id, job.job_id);
+    }
+
+    #[test]
+    fn guest_cannot_keep_a_job_for_longer_than_its_time_limit() {
+        let (mut queue, [mine, bob, eve], _receiver) = queue_for_guests();
+        let start = Instant::now();
+        arrive(&mut queue, &eve, "eve", start);
+        let first = queue.hand_out(&bob, Some("bob"), start, false).unwrap();
+        let second = queue.hand_out(&eve, Some("eve"), start, false).unwrap();
+        assert!(queue.seconds.contains_key(&second.job_id));
+        let own = queue.hand_out(&mine, None, start, false).unwrap();
+        let mut renew =
+            |now| [&first, &second, &own].map(|job| queue.renew(&beat(&job.job_id), now).unwrap());
+        // The jobs of this queue have no time, besides what a guest gets to start.
+        assert_eq!(renew(start + GUEST_EXTRA_TIME), [true, true, true]);
+        let late = start + GUEST_EXTRA_TIME + LEASE / 2;
+        // A machine of the owner stops its jobs by itself.
+        assert_eq!(renew(late), [false, false, true]);
+        queue.expire(start + GUEST_EXTRA_TIME + LEASE);
+        assert!(queue.jobs[&first.job_id].queued);
+        assert!(queue.seconds.is_empty());
     }
 
     #[test]
