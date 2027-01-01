@@ -229,6 +229,30 @@ def test_job_survives_the_death_of_its_worker(start_worker, cluster, module, tmp
     assert list(batch) == [b"recovered"]
 
 
+@pytest.mark.skipif(os.name == "nt", reason="a test cannot send Ctrl+C there")
+def test_worker_that_is_told_to_stop_gives_its_jobs_back(start_worker, cluster, module, tmp_path):
+    log = tmp_path / "log"
+    source = f"""
+import time
+
+def run(inputs):
+    with open({str(log)!r}, "a") as log:
+        log.write("x")
+    time.sleep(float(open(inputs[0]).read()))
+"""
+    start = time.monotonic()
+    batch = cluster.map(module(source), [b"600"], copies=False)
+    # More times than a job may lose its worker.
+    for count in range(1, 5):
+        worker = start_worker()
+        wait_until(lambda: log.exists() and len(log.read_text()) == count)
+        worker.terminate()
+        assert worker.wait(timeout=10) == 0
+    # A lease takes longer than all of this.
+    assert time.monotonic() - start < 30
+    del batch
+
+
 def test_jobs_go_on_while_the_server_is_away(start_worker, module, tmp_path):
     link = Link(PORT)
     access = Path(shutil.copytree(MASTER_ACCESS, tmp_path / "master"))

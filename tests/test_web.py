@@ -165,6 +165,21 @@ def test_browser_stops_a_job_at_its_timeout(start_browser_worker, cluster, prime
     assert wait_for(page, lambda: next(quick)) == b"4"
 
 
+def test_page_that_is_told_to_stop_gives_its_jobs_back(start_browser_worker, cluster, primes):
+    batch = cluster.map(primes, [b"0 4000000000"], ram_mb=16, copies=False)
+    start = time.monotonic()
+    # More times than a job may lose its worker.
+    for _ in range(4):
+        page = start_browser_worker()
+        playwright.expect(page.locator("#jobs")).to_have_text("1")
+        page.click("#start")
+        playwright.expect(page.locator("#log")).to_contain_text("rejected: the page was told to stop")
+        page.reload()
+    # A lease takes longer than all of this.
+    assert time.monotonic() - start < 30
+    del batch
+
+
 def test_browser_goes_on_with_a_job_while_the_server_is_away(
     start_browser_worker, primes, tmp_path
 ):

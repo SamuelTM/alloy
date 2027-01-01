@@ -106,10 +106,14 @@ pub async fn run(
         command.envs(GPU_VARIABLES.map(|name| (name, "-1")));
     }
     #[cfg(unix)]
-    command.process_group(0);
-    if priority == Priority::Low {
-        lower_priority(&mut command);
+    {
+        command.process_group(0);
+        if priority == Priority::Low {
+            lower_priority(&mut command);
+        }
     }
+    #[cfg(windows)]
+    command.creation_flags(windows::flags(priority));
 
     let mut child = command
         .spawn()
@@ -197,8 +201,8 @@ pub fn out_of_memory(ram_mb: u64, error: &str) -> anyhow::Error {
     std::io::Error::new(ErrorKind::OutOfMemory, error).into()
 }
 
+#[cfg(unix)]
 fn lower_priority(command: &mut Command) {
-    #[cfg(unix)]
     // SAFETY: the closure only makes a system call, which is allowed after a fork.
     unsafe {
         command.pre_exec(|| {
@@ -206,11 +210,6 @@ fn lower_priority(command: &mut Command) {
             libc::setpriority(libc::PRIO_PROCESS, 0, 19);
             Ok(())
         });
-    }
-    #[cfg(windows)]
-    {
-        const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x4000;
-        command.creation_flags(BELOW_NORMAL_PRIORITY_CLASS);
     }
 }
 
@@ -245,6 +244,20 @@ mod windows {
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
         SetInformationJobObject,
     };
+    use windows_sys::Win32::System::Threading::{
+        BELOW_NORMAL_PRIORITY_CLASS, CREATE_NEW_PROCESS_GROUP,
+    };
+
+    use crate::config::Priority;
+
+    /// How to start a job. In a group of its own, it does not get the Ctrl+C of the
+    /// worker, which would look like a failure of the job.
+    pub fn flags(priority: Priority) -> u32 {
+        match priority {
+            Priority::Low => CREATE_NEW_PROCESS_GROUP | BELOW_NORMAL_PRIORITY_CLASS,
+            Priority::Normal => CREATE_NEW_PROCESS_GROUP,
+        }
+    }
 
     /// Holds a process and everything it starts. Windows kills them all when this
     /// is dropped, or when the worker dies.

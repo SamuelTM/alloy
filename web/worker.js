@@ -17,6 +17,8 @@ const REQUEST_WAIT = 10_000;
 /** How long the master may take to confirm a result, each time and in total. */
 const REPORT_WAIT = 2000;
 const REPORT_TIME = 20_000;
+/** How long a page that was told to stop takes at most to give its jobs back. */
+const LEAVE_TIME = 4000;
 /** A server that answers none of three pings is away. This must take less than a lease. */
 const PING_INTERVAL = 5000;
 const MAX_MODULES = 32;
@@ -112,6 +114,11 @@ export async function start(settings, log) {
   /** Without the server, silence says nothing about the master. */
   let connected = true;
   let wake = () => {};
+  /** Ends every job, now and later, with what it gets. */
+  let leave;
+  const left = new Promise((resolve) => {
+    leave = resolve;
+  });
 
   (async () => {
     for await (const status of client.status()) {
@@ -129,7 +136,6 @@ export async function start(settings, log) {
   async function serve() {
     while (!stopped) {
       const job = await askForJob();
-      if (stopped) break;
       if (job) {
         const ram = job.resources.ram_mb;
         known = job.declared_mb ? ram : 0;
@@ -137,7 +143,7 @@ export async function start(settings, log) {
         const crowded = !hasRoom(ram) && known > 0 && running.size > 0;
         const run = { job, crowded, starting: !crowded, size: 0 };
         running.add(run);
-        handle(run).finally(() => {
+        run.finished = handle(run).finally(() => {
           running.delete(run);
           wake();
         });
@@ -220,7 +226,7 @@ export async function start(settings, log) {
       const callback = (error) => error || resolve("the master does not want it anymore");
       stops = client.subscribe(`${inbox}.stop.${job.job_id}`, { callback });
     });
-    const outcome = await Promise.race([work, sendHeartbeats(run), told]);
+    const outcome = await Promise.race([work, sendHeartbeats(run), told, left]);
     run.done = true;
     stops.unsubscribe();
     run.thread?.terminate();
@@ -246,7 +252,7 @@ export async function start(settings, log) {
       client.publish(subject("results"), body);
       return true;
     }
-    for (let since = performance.now(); performance.now() - since < REPORT_TIME && !stopped; ) {
+    for (let since = performance.now(); performance.now() - since < REPORT_TIME && !client.isClosed(); ) {
       if (connected) {
         try {
           await client.request(subject("results"), body, { timeout: REPORT_WAIT });
@@ -418,7 +424,7 @@ export async function start(settings, log) {
     });
   }
 
-  serve();
+  const serving = serve();
   return {
     /** Resolves when the connection is closed for good, with the error if there is one. */
     closed: client.closed(),
@@ -431,14 +437,13 @@ export async function start(settings, log) {
       }
       return usage;
     },
-    /** Stops the jobs. Their leases end, and they run again somewhere. */
+    /** Gives the jobs back, so that other workers get them at once. */
     async stop() {
       stopped = true;
       wake();
-      for (const run of running) {
-        run.done = true;
-        run.thread?.terminate();
-      }
+      leave(rejected("the page was told to stop", true));
+      const over = serving.then(() => Promise.all([...running].map((run) => run.finished)));
+      await Promise.race([over, sleep(LEAVE_TIME)]);
       await client.close();
     },
   };

@@ -26,6 +26,7 @@ use alloy_core::protocol::{
 use anyhow::{Context, Result, anyhow};
 use async_nats::Client;
 use futures_util::StreamExt;
+use tokio::sync::watch;
 use tokio::task::JoinSet;
 use uuid::Uuid;
 
@@ -43,6 +44,9 @@ const MAX_MODULES: usize = 32;
 /// that is away is noticed before the total is over.
 const REPORT_WAIT: Duration = Duration::from_secs(2);
 const REPORT_TIME: Duration = Duration::from_secs(20);
+/// How long a worker that was told to stop takes at most to give its jobs back. Windows
+/// gives a program whose window was closed 5 seconds.
+const LEAVE_TIME: Duration = Duration::from_secs(4);
 
 struct Worker {
     config: Config,
@@ -55,6 +59,8 @@ struct Worker {
     wasm: Arc<Wasm>,
     jobs_dir: PathBuf,
     environments: Environments,
+    /// Whether the worker was told to stop.
+    leaving: watch::Sender<bool>,
 }
 
 #[tokio::main]
@@ -131,20 +137,61 @@ async fn main() -> Result<()> {
         wasm: Wasm::start()?,
         jobs_dir,
         environments,
+        leaving: watch::Sender::new(false),
     };
-    Arc::new(worker).serve().await
+    let worker = Arc::new(worker);
+    let told = told_to_stop()?;
+    let told_worker = worker.clone();
+    tokio::spawn(async move {
+        told.await;
+        told_worker.leaving.send_replace(true);
+    });
+    worker.serve().await
+}
+
+/// Waits until the user or the system tells this program to stop.
+#[cfg(unix)]
+fn told_to_stop() -> Result<impl Future<Output = ()>> {
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let mut terminate = signal(SignalKind::terminate())?;
+    Ok(async move {
+        tokio::select! {
+            _ = interrupt.recv() => {}
+            _ = terminate.recv() => {}
+        }
+    })
+}
+
+/// Waits until the user or the system tells this program to stop.
+#[cfg(windows)]
+fn told_to_stop() -> Result<impl Future<Output = ()>> {
+    use tokio::signal::windows::{ctrl_break, ctrl_c, ctrl_close};
+    let (mut interrupt, mut stop, mut close) = (ctrl_c()?, ctrl_break()?, ctrl_close()?);
+    Ok(async move {
+        tokio::select! {
+            _ = interrupt.recv() => {}
+            _ = stop.recv() => {}
+            _ = close.recv() => {}
+        }
+    })
 }
 
 impl Worker {
     async fn serve(self: Arc<Self>) -> Result<()> {
         let mut free = self.config.resources();
         let mut running = JoinSet::new();
-        loop {
+        while !*self.leaving.borrow() {
             while let Some(done) = running.try_join_next() {
                 let resources: Resources = done?;
                 free = free.plus(&resources);
             }
-            if let Some(job) = self.ask_for_job(free).await {
+            let job = tokio::select! {
+                job = self.ask_for_job(free) => job,
+                // A master may have a job on its way here, which must go back too.
+                _ = async { self.left().await; tokio::time::sleep(REPORT_WAIT).await } => None,
+            };
+            if let Some(job) = job {
                 free = free.minus(&job.resources);
                 let worker = self.clone();
                 running.spawn(async move {
@@ -157,8 +204,18 @@ impl Worker {
             tokio::select! {
                 _ = tokio::time::sleep(IDLE_WAIT) => {}
                 Some(done) = running.join_next() => free = free.plus(&done?),
+                _ = self.left() => {}
             }
         }
+        let give_back = async { while running.join_next().await.is_some() {} };
+        let _ = tokio::time::timeout(LEAVE_TIME, give_back).await;
+        Ok(())
+    }
+
+    /// Waits until the worker is told to stop.
+    async fn left(&self) {
+        // It only fails without the sender, which the worker has.
+        let _ = self.leaving.subscribe().wait_for(|leaving| *leaving).await;
     }
 
     /// Returns `None` when there is no job that fits or no master to answer.
@@ -205,6 +262,8 @@ impl Worker {
                 log(format!("{} stopped: {reason}", job.job_id));
                 return;
             }
+            // Another worker gets the job at once, and the job loses no attempt.
+            _ = self.left() => Err(anyhow!("the worker is closing")),
         };
         // Errors from the job itself are part of the outcome. The others are problems
         // of this node, and the job may run elsewhere. Those that get here come from
