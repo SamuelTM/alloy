@@ -161,7 +161,8 @@ def test_browser_stops_a_job_at_its_timeout(start_browser_worker, cluster, prime
     endless = cluster.map(primes, [b"0 4000000000"], ram_mb=16, timeout_s=1)
     with pytest.raises(RuntimeError, match="Timeout"):
         wait_for(page, lambda: next(endless))
-    quick = cluster.map(primes, [b"0 10"], ram_mb=16)
+    # Longer than the timers of a browser.
+    quick = cluster.map(primes, [b"0 10"], ram_mb=16, timeout_s=3_000_000)
     assert wait_for(page, lambda: next(quick)) == b"4"
 
 

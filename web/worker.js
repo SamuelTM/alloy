@@ -21,6 +21,8 @@ const REPORT_TIME = 20_000;
 const LEAVE_TIME = 4000;
 /** A server that answers none of three pings is away. This must take less than a lease. */
 const PING_INTERVAL = 5000;
+/** About 24 days. A browser takes a longer timer as one that is over at once. */
+const MAX_TIMER = 2 ** 31 - 1;
 const MAX_MODULES = 32;
 const MAX_ERROR_CHARS = 8000;
 /** Jobs use no disk here, so any amount that one declares fits. */
@@ -396,7 +398,7 @@ export async function start(settings, log) {
     let timer;
     let began = false;
     const last = new Promise((resolve) => {
-      timer = setTimeout(() => resolve({ timeout: true }), run.job.timeout_ms);
+      timer = setTimeout(() => resolve({ timeout: true }), Math.min(run.job.timeout_ms, MAX_TIMER));
       thread.onmessage = ({ data }) => {
         if (!("started" in data)) return resolve(data);
         began = true;
