@@ -1,13 +1,14 @@
 //! Runs the Python code of a job in its own process.
 
 use std::fs::File;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
 
 use alloy_core::protocol::{FailReason, JobRequest};
 use anyhow::{Context, Result};
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::process::Command;
 
 use crate::config::Priority;
@@ -17,6 +18,8 @@ use crate::monitor::{self, Monitor};
 
 /// Keeps error messages well below the NATS message limit.
 pub const MAX_ERROR_CHARS: usize = 8_000;
+/// How much of a log is read, which has that many characters of any kind.
+const MAX_LOG_BYTES: u64 = 4 * MAX_ERROR_CHARS as u64;
 
 /// Common numeric libraries read their thread count from these.
 const THREAD_VARIABLES: [&str; 5] = [
@@ -167,8 +170,7 @@ pub async fn run(
     if status.success() {
         return Ok(Ok(()));
     }
-    let log = tokio::fs::read(&log_path).await?;
-    let log = String::from_utf8_lossy(&log);
+    let log = end_of(&log_path).await?;
     let error = format!("{status}\n{}", last_chars(log.trim(), MAX_ERROR_CHARS));
     // What the job used is free again. If that is still less than what it declared,
     // the machine could not have given it. Otherwise the job asked for too much.
@@ -180,6 +182,17 @@ pub async fn run(
         reason: FailReason::Exception,
         error,
     }))
+}
+
+/// The end of a log, which may be much bigger than what the worker should have in memory.
+async fn end_of(log: &Path) -> Result<String> {
+    let mut file = tokio::fs::File::open(log).await?;
+    let size = file.metadata().await?.len();
+    let start = size.saturating_sub(MAX_LOG_BYTES);
+    file.seek(SeekFrom::Start(start)).await?;
+    let mut end = Vec::new();
+    file.take(MAX_LOG_BYTES).read_to_end(&mut end).await?;
+    Ok(String::from_utf8_lossy(&end).into_owned())
 }
 
 /// Whether the process ended like one that did not get memory.
@@ -373,6 +386,22 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         panic!("a process of the job still runs");
+    }
+
+    #[tokio::test]
+    async fn only_the_end_of_a_log_is_read() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("log");
+        std::fs::write(&path, "short").unwrap();
+        assert_eq!(end_of(&path).await.unwrap(), "short");
+
+        let mut log = File::create(&path).unwrap();
+        log.set_len(1 << 30).unwrap();
+        std::io::Seek::seek(&mut log, SeekFrom::End(0)).unwrap();
+        std::io::Write::write_all(&mut log, b"ValueError: the end").unwrap();
+        let end = end_of(&path).await.unwrap();
+        assert_eq!(end.len() as u64, MAX_LOG_BYTES);
+        assert!(end.ends_with("ValueError: the end"));
     }
 
     #[tokio::test]
