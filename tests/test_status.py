@@ -1,4 +1,6 @@
 import json
+import os
+import socket
 import ssl
 import subprocess
 import time
@@ -30,10 +32,12 @@ def run(inputs):
 
 
 @pytest.fixture
-def state():
+def state(request):
     """Runs the status program, and returns what tells its state."""
     address = f"127.0.0.1:{STATUS_PORT}"
-    command = [STATUS, MASTER_ACCESS, FOLDER / "cluster/server", address]
+    # A test may start the program with another one.
+    command = [*getattr(request, "param", []), STATUS]
+    command += [MASTER_ACCESS, FOLDER / "cluster/server", address]
     program = subprocess.Popen(command, stderr=subprocess.PIPE, text=True)
     # It says where the page is once it listens.
     program.stderr.readline()
@@ -89,3 +93,13 @@ def test_idle_workers_do_not_wait_for_it(cluster, module, start_worker, state):
         assert list(cluster.map(path, [b"x"])) == [b"x"]
         # Without an answer, a worker only asks again after 10 seconds.
         assert time.monotonic() - start < 4
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows has no such limit")
+@pytest.mark.parametrize("state", [["sh", "-c", 'ulimit -n 64; exec "$@"', "sh"]], indirect=True)
+def test_page_is_back_after_more_connections_than_it_can_have(state):
+    connections = [socket.create_connection(("127.0.0.1", STATUS_PORT)) for _ in range(80)]
+    time.sleep(2)
+    for connection in connections:
+        connection.close()
+    assert state(lambda state: state["connected"])

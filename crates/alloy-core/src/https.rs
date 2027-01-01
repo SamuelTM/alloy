@@ -14,6 +14,8 @@ use tokio_rustls::rustls::pki_types::pem::PemObject;
 use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
 
 const REQUEST_WAIT: Duration = Duration::from_secs(10);
+/// How long to wait after a connection that could not be taken.
+const ACCEPT_PAUSE: Duration = Duration::from_secs(1);
 const MAX_REQUEST_BYTES: u64 = 16 * 1024;
 
 /// Answers every request with the bytes that `respond` gives for its path.
@@ -54,7 +56,15 @@ pub async fn serve(
     ));
     let respond = Arc::new(respond);
     loop {
-        let (stream, _) = listener.accept().await?;
+        let stream = match listener.accept().await {
+            Ok((stream, _)) => stream,
+            // For example, too many open connections. Some of them close soon.
+            Err(error) => {
+                log(format!("could not take a connection: {error}"));
+                tokio::time::sleep(ACCEPT_PAUSE).await;
+                continue;
+            }
+        };
         let (acceptor, respond) = (acceptor.clone(), respond.clone());
         tokio::spawn(async move {
             // Browsers open connections that they do not use, so errors are not news.
