@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use alloy_core::protocol::{FailReason, JobRequest};
 use anyhow::{Context, Result};
-use tokio::process::{Child, Command};
+use tokio::process::Command;
 
 use crate::config::Priority;
 #[cfg(target_os = "linux")]
@@ -116,6 +116,9 @@ pub async fn run(
         .with_context(|| format!("could not start {}", python.display()))?;
     #[cfg(windows)]
     let _processes = windows::JobObject::hold(&child)?;
+    let pid = child.id().context("the job has no process id")?;
+    #[cfg(unix)]
+    let _processes = Group(pid);
     // `wait` would close it, and the runner takes that as the worker dying.
     let _stdin = child.stdin.take();
     // It has the other end of the channel, which must close if the job dies.
@@ -139,19 +142,18 @@ pub async fn run(
         }
     };
 
-    let pid = child.id().context("the job has no process id")?;
     let timeout = Duration::from_millis(job.timeout_ms);
     let status = tokio::select! {
         status = child.wait() => status?,
         error = monitor.exceeds(pid, gpu_id, &job.resources) => {
-            kill(&mut child).await?;
+            child.kill().await?;
             return Ok(Err(Failure {
                 reason: FailReason::ResourceLimitExceeded,
                 error,
             }));
         }
         _ = tokio::time::sleep(timeout) => {
-            kill(&mut child).await?;
+            child.kill().await?;
             return Ok(Err(Failure {
                 reason: FailReason::Timeout,
                 error: format!("ran for more than {timeout:?}"),
@@ -212,16 +214,17 @@ fn lower_priority(command: &mut Command) {
     }
 }
 
-/// Kills the process and, on Unix, everything it started. On Windows, the rest dies
-/// with the `JobObject`.
-async fn kill(child: &mut Child) -> Result<()> {
-    #[cfg(unix)]
-    if let Some(pid) = child.id() {
-        // SAFETY: plain system call. The child leads its own process group.
-        unsafe { libc::killpg(pid as i32, libc::SIGKILL) };
+/// Kills the job and everything it started when this is dropped, however the job
+/// ended. On Windows, the `JobObject` does it.
+#[cfg(unix)]
+struct Group(u32);
+
+#[cfg(unix)]
+impl Drop for Group {
+    fn drop(&mut self) {
+        // SAFETY: plain system call. The job leads its own process group.
+        unsafe { libc::killpg(self.0 as i32, libc::SIGKILL) };
     }
-    child.kill().await?;
-    Ok(())
 }
 
 /// The end of a traceback is the useful part.
@@ -289,8 +292,8 @@ mod tests {
 
     use super::*;
 
-    /// Runs Python code that declared `ram_mb`, and returns how it failed.
-    async fn fail(code: &str, ram_mb: u64) -> Result<Failure> {
+    /// Runs Python code that declared `ram_mb`.
+    async fn run_code(code: &str, ram_mb: u64) -> Result<Result<(), Failure>> {
         let folder = tempfile::tempdir().unwrap();
         let module = format!("def run(inputs):\n    {code}\n");
         std::fs::write(folder.path().join("job_module.py"), module).unwrap();
@@ -316,8 +319,47 @@ mod tests {
         let monitor = Monitor::start(false).unwrap();
         let python = Path::new("python3");
         let priority = Priority::Normal;
-        let result = run(python, folder.path(), &[], &job, priority, &monitor).await;
+        run(python, folder.path(), &[], &job, priority, &monitor).await
+    }
+
+    /// Runs Python code that declared `ram_mb`, and returns how it failed.
+    async fn fail(code: &str, ram_mb: u64) -> Result<Failure> {
+        let result = run_code(code, ram_mb).await;
         result.map(|result| result.expect_err("the job must fail"))
+    }
+
+    #[tokio::test]
+    async fn processes_of_a_job_die_when_the_worker_drops_it() {
+        let folder = tempfile::tempdir().unwrap();
+        let pid_file = folder.path().join("pid");
+        // The job never lets its other thread run, which would also kill them.
+        let code = format!(
+            "import os, subprocess, sys
+    sys.setswitchinterval(1000)
+    child = subprocess.Popen(['sleep', '60'])
+    with open('pid', 'w') as file: file.write(str(child.pid))
+    os.rename('pid', {pid_file:?})
+    while True: pass"
+        );
+        let started = async {
+            while !pid_file.exists() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::select! {
+            _ = run_code(&code, 500) => panic!("the job must not end"),
+            _ = started => {}
+            _ = tokio::time::sleep(Duration::from_secs(30)) => panic!("the job did not start"),
+        }
+        let pid: i32 = std::fs::read_to_string(&pid_file).unwrap().parse().unwrap();
+        for _ in 0..100 {
+            // SAFETY: plain system call, which only asks if the process exists.
+            if unsafe { libc::kill(pid, 0) } != 0 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("a process of the job still runs");
     }
 
     #[tokio::test]
