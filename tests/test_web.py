@@ -181,6 +181,42 @@ def test_page_that_is_told_to_stop_gives_its_jobs_back(start_browser_worker, clu
     del batch
 
 
+# Gives one job like a master of another version, and returns what the worker answers.
+OTHER_MASTER = """async ([servers, key, engine]) => {
+    const { nkeyAuthenticator, wsconnect } = await import("./nats.js");
+    const authenticator = nkeyAuthenticator(new TextEncoder().encode(key));
+    const client = await wsconnect({ servers, authenticator });
+    const results = client.subscribe("alloy.results", { max: 1 });
+    client.subscribe("alloy.work", {
+        max: 1,
+        callback: (_, message) => message.respond(JSON.stringify({
+            protocol: 1, job_id: "old", attempt: 1, engine, module: "old/module", environment: null,
+            inputs: [], inline_input: "", timeout_ms: 60000, lease_ms: 30000,
+            resources: { threads: 1, ram_mb: 1, disk_mb: 0 },
+        })),
+    });
+    for await (const message of results) {
+        message.respond("");
+        await client.flush();
+        await client.close();
+        return message.json();
+    }
+}"""
+
+
+@pytest.mark.parametrize("engine", ["native", "wasm"])
+def test_job_of_another_version_goes_back(page, start_browser_worker, start_worker, engine):
+    if engine == "native":
+        start_worker()
+    else:
+        start_browser_worker()
+    key = re.search('key = "(.*)"', (MASTER_ACCESS / "cluster.toml").read_text()).group(1)
+    server = f"wss://localhost:{PORT + WEB_SOCKET}"
+    answer = page.evaluate(OTHER_MASTER, [server, key, engine])
+    assert (answer["job_id"], answer["status"]) == ("old", "REJECTED")
+    assert "another version" in answer["error"]
+
+
 def test_browser_goes_on_with_a_job_while_the_server_is_away(
     start_browser_worker, primes, tmp_path
 ):

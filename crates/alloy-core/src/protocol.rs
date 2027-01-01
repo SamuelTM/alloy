@@ -191,7 +191,7 @@ pub struct EnvironmentRef {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct JobRequest {
-    /// Version of the master. The worker talks to an older one in the old way.
+    /// Version of the master. A worker gives back the jobs of another version.
     #[serde(default = "first_protocol")]
     pub protocol: u32,
     pub job_id: String,

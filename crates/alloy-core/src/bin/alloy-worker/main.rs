@@ -39,6 +39,8 @@ const IDLE_WAIT: Duration = Duration::from_millis(500);
 /// How many tenths of `IDLE_WAIT` the first connection may take before the worker
 /// says that the server is away.
 const CONNECT_WAITS: u32 = 60;
+const OTHER_VERSION: &str = "the master runs another version of alloy. Use the same version \
+                             on every machine";
 const MAX_MODULES: usize = 32;
 /// How long the master may take to confirm a result, each time and in total. A server
 /// that is away is noticed before the total is over.
@@ -288,7 +290,7 @@ impl Worker {
             outcome,
         };
         let body = serde_json::to_vec(&response).expect("responses are valid JSON");
-        if !self.report(job, body).await {
+        if !self.report(body).await {
             // The lease will end, and the job will run again somewhere.
             log(format!("could not report {}", job.job_id));
         }
@@ -296,12 +298,7 @@ impl Worker {
 
     /// Sends the result until the master confirms it, and waits for a server that is
     /// away. A result that got lost would make the job run again, and count as a failure.
-    async fn report(&self, job: &JobRequest, body: Vec<u8>) -> bool {
-        // Masters before version 2 do not confirm.
-        if job.protocol < 2 {
-            let sent = self.client.publish(RESULT_SUBJECT, body.into());
-            return sent.await.is_ok();
-        }
+    async fn report(&self, body: Vec<u8>) -> bool {
         let mut since = Instant::now();
         while since.elapsed() < REPORT_TIME {
             if !access::is_connected(&self.client) {
@@ -345,14 +342,6 @@ impl Worker {
         let mut answered = Instant::now();
         loop {
             tokio::time::sleep(lease / 3).await;
-            // Masters before version 2 do not answer.
-            if job.protocol < 2 {
-                let sent = self.client.publish(HEARTBEAT_SUBJECT, body.clone().into());
-                if sent.await.is_err() {
-                    return "the connection closed";
-                }
-                continue;
-            }
             let request = self.client.request(HEARTBEAT_SUBJECT, body.clone().into());
             match tokio::time::timeout(lease / 3, request).await {
                 Ok(Ok(answer)) if *answer.payload == *b"false" => {
@@ -370,6 +359,9 @@ impl Worker {
 
     /// Runs the job in a temporary folder and stores its output.
     async fn run_job(&self, job: &JobRequest) -> Result<Outcome> {
+        if job.protocol != PROTOCOL {
+            return Ok(rejected(anyhow!(OTHER_VERSION), false));
+        }
         // A master older than the list of engines does not look at it.
         if !self.config.engines().contains(&job.engine) {
             let error = anyhow!("this node does not run {:?} jobs", job.engine);
@@ -452,8 +444,7 @@ impl Worker {
         // Each attempt has its own name, so a slow worker cannot replace an output.
         let name = format!("{}/output-{}", job.job_id, job.attempt);
         let size = tokio::fs::metadata(&output).await?.len();
-        // Masters before version 2 only read outputs from the store.
-        if job.protocol >= 2 && size <= INLINE_LIMIT as u64 {
+        if size <= INLINE_LIMIT as u64 {
             return Ok(Outcome::Success {
                 output: String::new(),
                 data: Some(to_text(&tokio::fs::read(output).await?)),

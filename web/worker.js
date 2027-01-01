@@ -241,19 +241,14 @@ export async function start(settings, log) {
     counts[outcome.status === "SUCCESS" ? "done" : "failed"] += 1;
 
     const response = { job_id: job.job_id, attempt: job.attempt, worker: settings.name, session, ...outcome };
-    if (!(await report(job, JSON.stringify(response)))) {
+    if (!(await report(JSON.stringify(response)))) {
       // The lease will end, and the job will run again somewhere.
       log(`could not report ${job.job_id}`);
     }
   }
 
   /** Sends the result until the master confirms it, and waits for a server that is away. */
-  async function report(job, body) {
-    // Masters before version 2 do not confirm.
-    if (job.protocol < 2) {
-      client.publish(subject("results"), body);
-      return true;
-    }
+  async function report(body) {
     for (let since = performance.now(); performance.now() - since < REPORT_TIME && !client.isClosed(); ) {
       if (connected) {
         try {
@@ -294,6 +289,9 @@ export async function start(settings, log) {
   /** Returns the outcome of the job. Throws what the network fails at. */
   async function runJob(run) {
     const { job } = run;
+    if (job.protocol !== PROTOCOL) {
+      return rejected("the master runs another version of alloy. Use the same version on every machine", false);
+    }
     // A master older than the list of engines does not look at it.
     if (job.engine !== "wasm") return rejected("this node only runs wasm jobs", false);
     const inline = job.inline_input ?? null;
