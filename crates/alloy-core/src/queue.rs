@@ -68,7 +68,7 @@ pub struct Job {
     holder: Option<String>,
     /// Name of that worker, if it is a guest.
     guest: Option<String>,
-    /// Sessions of the workers where the job failed.
+    /// Where the job failed, see `tried_as`.
     failed_on: Vec<String>,
     /// When the current worker is considered lost. `None` if no worker has the job.
     deadline: Option<Instant>,
@@ -372,7 +372,12 @@ impl Queue {
                 let wanted = |id: &String| {
                     self.jobs.get(id).is_some_and(|job| {
                         job.queued
-                            && !self.better_elsewhere(job, &kind, &work.session, now)
+                            && !self.better_elsewhere(
+                                job,
+                                &kind,
+                                tried_as(&work.session, guest),
+                                now,
+                            )
                             && !guest.is_some_and(|guest| self.took_part(id, job, guest))
                     })
                 };
@@ -410,6 +415,11 @@ impl Queue {
             || (self.seconds.values()).any(|second| second.job == id && is_guest(&second.guest))
     }
 
+    /// Whether the guest may run a job that another guest has, to check it.
+    fn can_check(&self, id: &str, job: &Job, guest: &str) -> bool {
+        !self.took_part(id, job, guest) && !job.failed_on.iter().any(|failed| failed == guest)
+    }
+
     /// Whether a guest other than `guest` is there to run the job as well.
     fn other_guest(&self, id: &str, guest: &str, now: Instant) -> bool {
         let Some(job) = self.jobs.get(id) else {
@@ -420,7 +430,7 @@ impl Queue {
             worker.at + WORKER_TIMEOUT > now
                 && kind.can_run_on(&worker.limits, worker.allow_install, &worker.engines)
                 && (worker.guest.as_deref())
-                    .is_some_and(|other| other != guest && !self.took_part(id, job, other))
+                    .is_some_and(|other| other != guest && self.can_check(id, job, other))
         })
     }
 
@@ -470,7 +480,7 @@ impl Queue {
                 && !self.refused(&work.session, &kind, now)
                 && match (self.needs_second(id), guest) {
                     (Some(Check::Owner), None) => true,
-                    (Some(Check::Guest), Some(guest)) => !self.took_part(id, job, guest),
+                    (Some(Check::Guest), Some(guest)) => self.can_check(id, job, guest),
                     _ => false,
                 }
         };
@@ -756,11 +766,11 @@ impl Queue {
 
     /// Whether the job failed on this worker and another one has not tried it yet.
     /// The cause may be the machine, like a missing package.
-    fn better_elsewhere(&self, job: &Job, kind: &Kind, session: &str, now: Instant) -> bool {
-        let failed_on = |session: &str| job.failed_on.iter().any(|failed| failed == session);
-        failed_on(session)
+    fn better_elsewhere(&self, job: &Job, kind: &Kind, who: &str, now: Instant) -> bool {
+        let failed_on = |who: &str| job.failed_on.iter().any(|failed| failed == who);
+        failed_on(who)
             && self.workers.iter().any(|(other, worker)| {
-                !failed_on(other)
+                !failed_on(tried_as(other, worker.guest.as_deref()))
                     && worker.at + WORKER_TIMEOUT > now
                     && kind.can_run_on(&worker.limits, worker.allow_install, &worker.engines)
                     && !self.refused(other, kind, now)
@@ -989,8 +999,9 @@ impl Queue {
                 }
                 let error = format!("{reason:?}: {error}");
                 // More memory than the job declared is too much on any node. A slow
-                // node, however, may run out of time where a fast one would not.
-                if reason == FailReason::ResourceLimitExceeded {
+                // node, however, may run out of time where a fast one would not. A
+                // guest may lie, so another machine tries the job.
+                if reason == FailReason::ResourceLimitExceeded && guest.is_none() {
                     let job = self.end(&response.job_id, None)?;
                     return Some((job, Err(format!("failed: {error}"))));
                 }
@@ -1051,7 +1062,8 @@ impl Queue {
                 return None;
             }
         };
-        job.failed_on.push(second.session);
+        let failed_on = tried_as(&second.session, second.guest.as_deref());
+        job.failed_on.push(failed_on.into());
         // Nobody needed a copy, so the job loses no attempt with it.
         if second.copy {
             return None;
@@ -1111,7 +1123,9 @@ impl Queue {
         let runs = self.seconds.values().any(is_mine);
         let job = self.jobs.get_mut(id)?;
         job.failures += 1;
-        job.failed_on.extend(job.holder.clone());
+        let holder = job.holder.as_deref();
+        let failed_on = holder.map(|session| tried_as(session, job.guest.as_deref()).into());
+        job.failed_on.extend(failed_on);
         job.error = error;
         // A machine of the owner runs the job as well, and may still give the output.
         if runs {
@@ -1144,6 +1158,12 @@ impl Queue {
             self.pending_of(kind).push_front(id.into());
         }
     }
+}
+
+/// How a job remembers the worker that it failed on: by its session, or by its name if
+/// it is a guest, which could say that it is another session.
+fn tried_as<'a>(session: &'a str, guest: Option<&'a str>) -> &'a str {
+    guest.unwrap_or(session)
 }
 
 /// Changes the RAM that the job gets. The request keeps what the job declared.
@@ -1489,6 +1509,59 @@ mod tests {
         let outcome = failed(FailReason::ResourceLimitExceeded);
         let (_, result) = queue.finish(response(1, outcome), None, now).unwrap();
         assert!(result.unwrap_err().contains("ResourceLimitExceeded"));
+    }
+
+    #[test]
+    fn guest_that_says_a_job_fails_does_not_end_it() {
+        let (mut queue, [mine, bob, _], _receiver) = queue_for_guests();
+        let now = Instant::now();
+        // A machine of the owner is there, but busy.
+        let busy = WorkRequest {
+            free: Resources::default(),
+            engines: mine.engines.clone(),
+            ..worker(&mine.session, NEEDED)
+        };
+        assert!(queue.hand_out(&busy, None, now, false).is_none());
+        let job = queue.hand_out(&bob, Some("bob"), now, false).unwrap();
+        let outcome = failed(FailReason::ResourceLimitExceeded);
+        let lie = response_of(&bob.session, &job.job_id, 1, outcome);
+        assert!(queue.finish(lie, Some("bob"), now).is_none());
+
+        // It does not get the job again by saying that it just started.
+        let again = WorkRequest {
+            session: "bob 2".into(),
+            engines: bob.engines.clone(),
+            ..worker("bob 2", NEEDED)
+        };
+        let other = queue.hand_out(&again, Some("bob"), now, false).unwrap();
+        assert_ne!(other.job_id, job.job_id);
+        let request = queue.hand_out(&mine, None, now, false).unwrap();
+        assert_eq!(request.job_id, job.job_id);
+    }
+
+    #[test]
+    fn guest_that_fails_to_check_another_does_not_end_the_job() {
+        let (mut queue, [_, bob, eve], _receiver) = queue_for_guests();
+        let now = Instant::now();
+        arrive(&mut queue, &eve, "eve", now);
+        let job = queue.hand_out(&bob, Some("bob"), now, false).unwrap();
+        let second = queue.hand_out(&eve, Some("eve"), now, false).unwrap();
+        assert!(queue.seconds.contains_key(&second.job_id));
+        let lie = response_of(&eve.session, &second.job_id, 1, failure());
+        assert!(queue.finish(lie, Some("eve"), now).is_none());
+        let next = queue.hand_out(&eve, Some("eve"), now, false).unwrap();
+        assert!(!queue.seconds.contains_key(&next.job_id));
+
+        // Nobody is left to check the first guest, so its output is enough.
+        assert!(
+            queue
+                .finish(answer(&job.job_id, b"x"), Some("bob"), now)
+                .is_none()
+        );
+        let [(over, Ok(_))] = &queue.expire(now)[..] else {
+            panic!("the job must be over");
+        };
+        assert!(!over.confirmed);
     }
 
     fn used(used_mb: u64) -> Outcome {
