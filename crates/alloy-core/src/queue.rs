@@ -786,6 +786,20 @@ impl Queue {
             })
     }
 
+    /// Offers no jobs of the kind to the worker for a while.
+    fn refuse(
+        &mut self,
+        session: String,
+        kind: Kind,
+        message: String,
+        transient: bool,
+        now: Instant,
+    ) {
+        let until = now + if transient { RETRY_TIME } else { REFUSAL_TIME };
+        let refusal = Refusal { until, message };
+        self.refusals.insert((session, kind), refusal);
+    }
+
     fn refused(&self, session: &str, kind: &Kind, now: Instant) -> bool {
         self.refusals
             .get(&(session.into(), kind.clone()))
@@ -1026,12 +1040,9 @@ impl Queue {
             Outcome::Rejected { error, transient } => {
                 // The machine may still run such a job with less RAM.
                 let kind = Kind::of(&job.request).with_ram(job.request.resources.ram_mb);
-                let refusal = Refusal {
-                    until: now + if transient { RETRY_TIME } else { REFUSAL_TIME },
-                    message: format!("{}: {error}", response.worker),
-                };
                 let current = job.request.attempt == response.attempt && job.deadline.is_some();
-                self.refusals.insert((response.session, kind), refusal);
+                let message = format!("{}: {error}", response.worker);
+                self.refuse(response.session, kind, message, transient, now);
                 if current {
                     self.put_back(&response.job_id);
                 }
@@ -1069,12 +1080,9 @@ impl Queue {
             }
             Outcome::Failed { reason, error } => format!("{reason:?}: {error}"),
             Outcome::Rejected { error, transient } => {
-                let refusal = Refusal {
-                    until: now + if transient { RETRY_TIME } else { REFUSAL_TIME },
-                    message: format!("{}: {error}", response.worker),
-                };
                 let kind = Kind::of(&job.request).with_ram(second.ram_mb);
-                self.refusals.insert((second.session, kind), refusal);
+                let message = format!("{}: {error}", response.worker);
+                self.refuse(second.session, kind, message, transient, now);
                 return None;
             }
         };
@@ -2293,6 +2301,24 @@ mod tests {
         assert!(queue.expire(now + LEASE).is_empty());
         assert!(!queue.has(&lost) && queue.jobs["a"].failures == 0);
         assert!(copy_for(&mut queue, "third", now + LEASE).is_some());
+    }
+
+    #[test]
+    fn machine_that_refuses_a_copy_gets_it_again_after_a_while() {
+        for (transient, pause) in [(true, RETRY_TIME), (false, REFUSAL_TIME)] {
+            let (mut queue, _receiver) = queue_with_copies(1);
+            let now = Instant::now();
+            queue.take(&worker("first", NEEDED), None, now);
+            let second = worker("second", NEEDED);
+            let copy = queue.take(&second, None, now).unwrap();
+            let error = "no room".into();
+            let refusal = Outcome::Rejected { error, transient };
+            let refusal = response_of("second", &copy.job_id, 1, refusal);
+            assert!(queue.finish(refusal, None, now).is_none());
+            let soon = now + pause - Duration::from_secs(1);
+            assert!(queue.take(&second, None, soon).is_none());
+            assert!(queue.take(&second, None, now + pause).is_some());
+        }
     }
 
     #[test]

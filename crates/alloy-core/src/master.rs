@@ -18,7 +18,7 @@ use uuid::Uuid;
 use crate::access;
 use crate::environment::hash;
 use crate::protocol::{
-    Engine, EnvironmentRef, FETCH_CHUNK, FETCH_SUBJECT, FetchReply, FetchRequest,
+    BANS_BUCKET, Engine, EnvironmentRef, FETCH_CHUNK, FETCH_SUBJECT, FetchReply, FetchRequest,
     HEARTBEAT_SUBJECT, Heartbeat, INLINE_LIMIT, JobRequest, JobResponse, PROTOCOL, RESULT_SUBJECT,
     Stores, WORK_SUBJECT, WorkRequest, find, from_text, get, guest_of, guest_subject, put, to_text,
 };
@@ -33,8 +33,6 @@ const TRANSFERS: usize = 16;
 /// Workers need a moment to show up before warning that none can run a job.
 const STUCK_WARNING_DELAY: Duration = Duration::from_secs(5);
 const STUCK_WARNING_INTERVAL: Duration = Duration::from_secs(60);
-/// Guests that gave a wrong result, by name. It outlives the masters.
-const BANS_BUCKET: &str = "alloy-bans";
 
 /// Connection to the cluster. It hands jobs to the workers that ask for them.
 pub struct Cluster {

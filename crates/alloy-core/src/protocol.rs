@@ -302,6 +302,8 @@ pub enum FailReason {
 pub const JOBS_BUCKET: &str = "alloy-jobs";
 /// Workers write here.
 pub const OUTPUTS_BUCKET: &str = "alloy-outputs";
+/// Guests that gave a wrong result, by name. It outlives the masters.
+pub const BANS_BUCKET: &str = "alloy-bans";
 
 #[derive(Clone)]
 pub struct Stores {

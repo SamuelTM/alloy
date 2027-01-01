@@ -24,6 +24,7 @@ from conftest import (
     Link,
     use_port,
 )
+from test_status import state
 
 playwright = pytest.importorskip("playwright.sync_api")
 
@@ -412,7 +413,7 @@ def test_two_guests_run_the_jobs_of_each_other(
 
 
 def test_guest_that_changes_a_result_gets_no_more_jobs(
-    page, start_browser_worker, start_worker, primes
+    page, start_browser_worker, start_worker, primes, state
 ):
     def cheat(route):
         response = route.fetch()
@@ -439,4 +440,5 @@ def test_guest_that_changes_a_result_gets_no_more_jobs(
     for master in careless, alloy.connect(MASTER_ACCESS):
         again = master.map(primes, RANGES, ram_mb=16)
         assert wait_for(page, lambda: {again.worker for _ in again}) == {"worker-0"}
+    assert state(lambda state: state["banned"])["banned"] == ["cheater"]
 

@@ -14,7 +14,7 @@ use alloy_core::access::{connect_with, is_connected};
 use alloy_core::https::serve;
 use alloy_core::log::log;
 use alloy_core::protocol::{
-    Engine, HEARTBEAT_SUBJECT, Heartbeat, JobRequest, JobResponse, Outcome, PROTOCOL,
+    BANS_BUCKET, Engine, HEARTBEAT_SUBJECT, Heartbeat, JobRequest, JobResponse, Outcome, PROTOCOL,
     RESULT_SUBJECT, Resources, WORK_SUBJECT, WorkRequest, guest_of, stop_of, usual_priority,
 };
 use anyhow::Result;
@@ -23,9 +23,6 @@ use futures_util::{StreamExt, TryStreamExt};
 use serde::Serialize;
 
 const PAGE: &str = include_str!("../../../../web/status.html");
-const BANS_BUCKET: &str = "alloy-bans";
-/// What NATS adds before the names in that bucket.
-const BANS_SUBJECT: &str = "$KV.alloy-bans.";
 /// How long until the list of banned guests is asked for again, if it did not come.
 const BANS_WAIT: Duration = Duration::from_secs(10);
 
@@ -507,6 +504,8 @@ async fn listen(client: Client, watch: Arc<Mutex<Watch>>) {
             tokio::time::sleep(BANS_WAIT).await;
         }
     });
+    // What NATS adds before the names in that bucket.
+    let bans_subject = format!("$KV.{BANS_BUCKET}.");
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     loop {
         let message = tokio::select! {
@@ -530,7 +529,7 @@ async fn listen(client: Client, watch: Arc<Mutex<Watch>>) {
             continue;
         }
         let subject = message.subject.as_str();
-        if subject.starts_with(BANS_SUBJECT) {
+        if subject.starts_with(&bans_subject) {
             let (client, watch) = (client.clone(), watch.clone());
             tokio::spawn(async move { read_bans(&client, &watch).await });
             continue;
