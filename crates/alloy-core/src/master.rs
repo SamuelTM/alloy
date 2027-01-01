@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -440,26 +440,30 @@ fn name_guest(guest: &str, worker: &mut String, session: &mut String) {
 /// Guests that get no more jobs from any master.
 struct Bans {
     store: kv::Store,
-    /// What the store said about each guest.
-    known: Mutex<HashMap<String, bool>>,
+    /// Those that the store has for sure. Nothing takes a ban back.
+    known: Mutex<HashSet<String>>,
 }
 
 impl Bans {
-    /// Asks the store once for each guest. A store that does not answer counts
-    /// as a ban for now, since a banned guest must not get a job.
+    /// Asks the store each time, since another master may have banned the guest in the
+    /// meantime. A store that does not answer counts as a ban for now, since a banned
+    /// guest must not get a job.
     async fn has(&self, guest: &str) -> bool {
-        if let Some(banned) = self.known.lock().unwrap().get(guest) {
-            return *banned;
-        }
-        let Ok(entry) = self.store.get(guest).await else {
+        if self.known.lock().unwrap().contains(guest) {
             return true;
-        };
-        let mut known = self.known.lock().unwrap();
-        *known.entry(guest.into()).or_insert(entry.is_some())
+        }
+        match self.store.get(guest).await {
+            Ok(None) => false,
+            Ok(Some(_)) => {
+                self.known.lock().unwrap().insert(guest.into());
+                true
+            }
+            Err(_) => true,
+        }
     }
 
     async fn add(&self, guest: &str) {
-        self.known.lock().unwrap().insert(guest.into(), true);
+        self.known.lock().unwrap().insert(guest.into());
         if let Err(error) = self.store.put(guest, "".into()).await {
             log(format!("alloy: could not save the ban of {guest}: {error}"));
         }

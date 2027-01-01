@@ -340,8 +340,12 @@ def test_guest_that_changes_a_result_gets_no_more_jobs(
         route.fulfill(response=response, body=response.text().replace(honest, f"{honest}.fill(55)"))
 
     page.route("**/job.js", cheat)
-    start_worker(native=False)
     start_browser_worker(threads=4, guest="cheater")
+    # This master meets the guest before the ban, and does not check it.
+    careless = alloy.connect(MASTER_ACCESS, check_guests=0)
+    wrong = careless.map(primes, RANGES[:2], ram_mb=16)
+    assert wait_for(page, lambda: {wrong.worker for _ in wrong}) == {"cheater"}
+    start_worker(native=False)
     # A machine of the owner runs every job of the guest as well.
     cluster = alloy.connect(MASTER_ACCESS, check_guests=1)
     batch = cluster.map(primes, RANGES, ram_mb=16)
@@ -350,7 +354,8 @@ def test_guest_that_changes_a_result_gets_no_more_jobs(
     with pytest.raises(RuntimeError, match="alloy-setup revoke cheater"):
         cluster.map(primes, RANGES, ram_mb=16)
 
-    # The ban is in the server, so another master does not give it jobs either.
-    again = alloy.connect(MASTER_ACCESS).map(primes, RANGES, ram_mb=16)
-    assert wait_for(page, lambda: {again.worker for _ in again}) == {"worker-0"}
+    # The ban is in the server, so other masters do not give it jobs either.
+    for master in careless, alloy.connect(MASTER_ACCESS):
+        again = master.map(primes, RANGES, ram_mb=16)
+        assert wait_for(page, lambda: {again.worker for _ in again}) == {"worker-0"}
 
