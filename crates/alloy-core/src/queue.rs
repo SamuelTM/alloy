@@ -1077,6 +1077,19 @@ impl Queue {
         self.give_up(&second.job)
     }
 
+    /// Starts every lease again, for when no worker can reach this master.
+    pub fn hold(&mut self, now: Instant) {
+        for job in self.jobs.values_mut() {
+            job.deadline = job.deadline.map(|_| job.lease_end(now));
+        }
+        for second in self.seconds.values_mut() {
+            second.deadline = now + second.lease;
+        }
+        for judged in self.judged.values_mut() {
+            judged.deadline = now + judged.lease;
+        }
+    }
+
     /// Takes jobs back from workers that went silent. Returns those that are over.
     pub fn expire(&mut self, now: Instant) -> Vec<Finished> {
         self.judged.retain(|_, judged| judged.deadline > now);
@@ -1742,6 +1755,21 @@ mod tests {
                 .take(&worker("first", NEEDED), None, start + LEASE)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn leases_do_not_end_while_the_server_is_away() {
+        let (mut queue, _receiver) = queue_with_copies(1);
+        let start = Instant::now();
+        queue.take(&worker("first", NEEDED), None, start);
+        queue.take(&worker("second", NEEDED), None, start);
+        queue.hold(start + LEASE * 2);
+        let back = start + LEASE * 3 - Duration::from_secs(1);
+        assert!(queue.expire(back).is_empty());
+        assert_eq!(queue.renew(&beat("a"), back), Some(true));
+        assert_eq!(queue.seconds.len(), 1);
+        queue.expire(start + LEASE * 3);
+        assert!(queue.seconds.is_empty());
     }
 
     #[test]

@@ -4,14 +4,26 @@ Without Chrome or the package playwright, these tests are skipped.
 """
 
 import re
+import shutil
 import subprocess
 import threading
 import time
+from pathlib import Path
 
 import alloy
 import pytest
 
-from conftest import FOLDER, GUESTS, MASTER_ACCESS, PORT, ROOT, WEB_SOCKET, WORKER_ACCESS
+from conftest import (
+    FOLDER,
+    GUESTS,
+    MASTER_ACCESS,
+    PORT,
+    ROOT,
+    WEB_SOCKET,
+    WORKER_ACCESS,
+    Link,
+    use_port,
+)
 
 playwright = pytest.importorskip("playwright.sync_api")
 
@@ -87,9 +99,9 @@ def wait_until(ready, seconds=10):
 
 @pytest.fixture
 def start_browser_worker(page):
-    def start(threads=1, ram_mb=1000, guest=None, page=page):
+    def start(threads=1, ram_mb=1000, guest=None, page=page, port=PORT + WEB_SOCKET):
         key = re.search('key = "(.*)"', (WORKER_ACCESS / "cluster.toml").read_text())
-        page.fill("#server", f"wss://localhost:{PORT + WEB_SOCKET}")
+        page.fill("#server", f"wss://localhost:{port}")
         page.fill("#key", GUESTS[guest] if guest else key.group(1))
         page.fill("#device-ram", "8000")
         page.fill("#ram", str(ram_mb))
@@ -151,6 +163,23 @@ def test_browser_stops_a_job_at_its_timeout(start_browser_worker, cluster, prime
         wait_for(page, lambda: next(endless))
     quick = cluster.map(primes, [b"0 10"], ram_mb=16)
     assert wait_for(page, lambda: next(quick)) == b"4"
+
+
+def test_browser_goes_on_with_a_job_while_the_server_is_away(
+    start_browser_worker, primes, tmp_path
+):
+    link, web_link = Link(PORT), Link(PORT + WEB_SOCKET)
+    access = Path(shutil.copytree(MASTER_ACCESS, tmp_path / "master"))
+    use_port(access, link.port)
+    page = start_browser_worker(port=web_link.port)
+    batch = alloy.connect(access).map(primes, [b"0 30000000"], ram_mb=16, lease_s=2)
+    playwright.expect(page.locator("#jobs")).to_have_text("1")
+    threading.Thread(target=link.cut, args=(6,)).start()
+    wait_for(page, lambda: web_link.cut(seconds=6))
+    assert wait_for(page, lambda: next(batch)) == b"1857859"
+    log = page.locator("#log").inner_text()
+    assert "connected again" in log
+    assert log.count("done in") == 1 and "stopped" not in log
 
 
 @pytest.mark.parametrize("guest", [None, "guest"])

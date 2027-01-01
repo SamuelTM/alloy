@@ -372,6 +372,11 @@ async fn renew_leases(mut heartbeats: Subscriber, client: Client, queue: Arc<Mut
 async fn expire_leases(shared: Shared, bans: Arc<Bans>) {
     loop {
         tokio::time::sleep(LEASE_CHECK).await;
+        // No worker can renew its lease, but the jobs go on.
+        if !access::is_connected(&shared.0) {
+            shared.2.lock().unwrap().hold(Instant::now());
+            continue;
+        }
         let (finished, caught) = {
             let mut queue = shared.2.lock().unwrap();
             (queue.expire(Instant::now()), queue.caught())

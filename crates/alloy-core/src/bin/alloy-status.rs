@@ -10,7 +10,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use alloy_core::access::connect_with;
+use alloy_core::access::{connect_with, is_connected};
 use alloy_core::https::serve;
 use alloy_core::log::log;
 use alloy_core::protocol::{
@@ -18,7 +18,6 @@ use alloy_core::protocol::{
     RESULT_SUBJECT, Resources, WORK_SUBJECT, WorkRequest, guest_of, stop_of, usual_priority,
 };
 use anyhow::Result;
-use async_nats::connection::State;
 use async_nats::{Client, ConnectOptions, StatusCode, Subject, jetstream};
 use futures_util::{StreamExt, TryStreamExt};
 use serde::Serialize;
@@ -355,6 +354,13 @@ impl Watch {
         self.ends.truncate(ENDS_KEPT);
     }
 
+    /// Starts the lease of every job again.
+    fn hold(&mut self, now: Instant) {
+        for run in self.runs.values_mut() {
+            run.deadline = now + run.lease();
+        }
+    }
+
     /// Ends the jobs whose worker or master went silent, and forgets what is too old.
     fn expire(&mut self, now: Instant) {
         self.asked.retain(|_, (_, at)| *at + REPLY_WAIT > now);
@@ -506,7 +512,12 @@ async fn listen(client: Client, watch: Arc<Mutex<Watch>>) {
         let message = tokio::select! {
             message = messages.next() => message,
             _ = tick.tick() => {
-                watch.lock().unwrap().expire(Instant::now());
+                let (mut watch, now) = (watch.lock().unwrap(), Instant::now());
+                // Without the server nobody is heard, but the jobs go on.
+                if !is_connected(&client) {
+                    watch.hold(now);
+                }
+                watch.expire(now);
                 continue;
             }
         };
@@ -613,7 +624,7 @@ fn respond(path: &str, client: &Client, watch: &Mutex<Watch>) -> Vec<u8> {
     let (status, kind, body) = match path {
         "/" => ("200 OK", "text/html; charset=utf-8", PAGE.into()),
         "/state" => {
-            let connected = client.connection_state() == State::Connected;
+            let connected = is_connected(client);
             let state = watch.lock().unwrap().to_json(connected, Instant::now());
             ("200 OK", "application/json", state.to_string())
         }
@@ -731,6 +742,17 @@ mod tests {
         watch.expire(now + LEASE);
         let tally = &watch.workers["one"].tally;
         assert_eq!((tally.stopped, tally.lost), (2, 1));
+    }
+
+    #[test]
+    fn jobs_are_not_lost_while_the_server_is_away() {
+        let (mut watch, now) = (Watch::default(), Instant::now());
+        ask(&mut watch, "one", "reply", now);
+        give(&mut watch, "reply", "a", now);
+        watch.hold(now + LEASE);
+        watch.expire(now + LEASE);
+        finish(&mut watch, "a", now + LEASE);
+        assert_eq!(watch.workers["one"].tally.done, 1);
     }
 
     #[test]

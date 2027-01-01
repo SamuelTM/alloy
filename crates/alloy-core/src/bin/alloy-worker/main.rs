@@ -25,7 +25,6 @@ use alloy_core::protocol::{
 };
 use anyhow::{Context, Result, anyhow};
 use async_nats::Client;
-use async_nats::connection::State;
 use futures_util::StreamExt;
 use tokio::task::JoinSet;
 use uuid::Uuid;
@@ -39,9 +38,11 @@ const IDLE_WAIT: Duration = Duration::from_millis(500);
 /// How many tenths of `IDLE_WAIT` the first connection may take before the worker
 /// says that the server is away.
 const CONNECT_WAITS: u32 = 60;
-const REPORT_ATTEMPTS: u32 = 3;
 const MAX_MODULES: usize = 32;
+/// How long the master may take to confirm a result, each time and in total. A server
+/// that is away is noticed before the total is over.
 const REPORT_WAIT: Duration = Duration::from_secs(2);
+const REPORT_TIME: Duration = Duration::from_secs(20);
 
 struct Worker {
     config: Config,
@@ -95,7 +96,7 @@ async fn main() -> Result<()> {
     // The connection is made in the background, and takes a moment.
     let mut connected = false;
     for _ in 0..CONNECT_WAITS {
-        connected = client.connection_state() == State::Connected;
+        connected = access::is_connected(&client);
         if connected {
             break;
         }
@@ -234,18 +235,27 @@ impl Worker {
         }
     }
 
-    /// Sends the result until the master confirms it. A result that got lost would
-    /// make the job run again, and count as a failure.
+    /// Sends the result until the master confirms it, and waits for a server that is
+    /// away. A result that got lost would make the job run again, and count as a failure.
     async fn report(&self, job: &JobRequest, body: Vec<u8>) -> bool {
         // Masters before version 2 do not confirm.
         if job.protocol < 2 {
             let sent = self.client.publish(RESULT_SUBJECT, body.into());
             return sent.await.is_ok();
         }
-        for _ in 0..REPORT_ATTEMPTS {
+        let mut since = Instant::now();
+        while since.elapsed() < REPORT_TIME {
+            if !access::is_connected(&self.client) {
+                since = Instant::now();
+                tokio::time::sleep(IDLE_WAIT).await;
+                continue;
+            }
             let request = self.client.request(RESULT_SUBJECT, body.clone().into());
-            if let Ok(Ok(_)) = tokio::time::timeout(REPORT_WAIT, request).await {
-                return true;
+            match tokio::time::timeout(REPORT_WAIT, request).await {
+                Ok(Ok(_)) => return true,
+                // Nobody listens. The master may still be connecting again.
+                Ok(Err(_)) => tokio::time::sleep(IDLE_WAIT).await,
+                Err(_) => {}
             }
         }
         false
@@ -290,6 +300,8 @@ impl Worker {
                     return "the master does not want it anymore";
                 }
                 Ok(Ok(_)) => answered = Instant::now(),
+                // The master cannot hear this worker, and may still want the job.
+                _ if !access::is_connected(&self.client) => answered = Instant::now(),
                 // By now the master has given the job to another worker, or is gone.
                 _ if answered.elapsed() >= lease => return "the master does not answer",
                 _ => {}

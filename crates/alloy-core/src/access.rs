@@ -2,9 +2,11 @@
 
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use crate::log::log;
 use anyhow::{Context, Result};
+use async_nats::connection::State;
 use async_nats::{Client, ConnectOptions, Event};
 use serde::{Deserialize, Serialize};
 
@@ -19,6 +21,10 @@ pub struct Access {
     /// Private key. It decides whether this is a master or a worker.
     pub key: String,
 }
+
+/// A server that answers none of three pings is away. Noticing that takes half of the
+/// usual lease of a job, since whoever counts a lease must know it before it ends.
+const PING_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Connects with the files in `folder`.
 ///
@@ -51,6 +57,7 @@ pub async fn connect_with(
     options
         .add_root_certificates(folder.join(CA_FILE))
         .require_tls(true)
+        .ping_interval(PING_INTERVAL)
         .event_callback(move |event| {
             let last = last.clone();
             async move {
@@ -70,4 +77,9 @@ pub async fn connect_with(
         .connect(&access.url)
         .await
         .with_context(|| format!("could not connect to {}", access.url))
+}
+
+/// Whether the server is there. Without it, silence says nothing about the others.
+pub fn is_connected(client: &Client) -> bool {
+    client.connection_state() == State::Connected
 }

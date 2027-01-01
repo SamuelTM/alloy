@@ -14,8 +14,11 @@ const INLINE_LIMIT = 256 * 1024;
 
 const IDLE_WAIT = 500;
 const REQUEST_WAIT = 10_000;
-const REPORT_ATTEMPTS = 3;
+/** How long the master may take to confirm a result, each time and in total. */
 const REPORT_WAIT = 2000;
+const REPORT_TIME = 20_000;
+/** A server that answers none of three pings is away. This must take less than a lease. */
+const PING_INTERVAL = 5000;
 const MAX_MODULES = 32;
 const MAX_ERROR_CHARS = 8000;
 /** Jobs use no disk here, so any amount that one declares fits. */
@@ -66,6 +69,7 @@ export async function start(settings, log) {
     inboxPrefix: inbox,
     // The server or the network may be away for a long time.
     maxReconnectAttempts: -1,
+    pingInterval: PING_INTERVAL,
   });
   // The stores do not exist until the first master connects, so they are not checked.
   const stores = new Objm(jetstream(client, { checkAPI: false }));
@@ -105,12 +109,20 @@ export async function start(settings, log) {
   let shared = globalThis.crossOriginIsolated === true;
   const counts = { done: 0, failed: 0 };
   let stopped = false;
+  /** Without the server, silence says nothing about the master. */
+  let connected = true;
   let wake = () => {};
 
   (async () => {
     for await (const status of client.status()) {
-      if (status.type === "disconnect") log("the connection dropped, trying again");
-      if (status.type === "reconnect") log("connected again");
+      if (status.type === "disconnect") {
+        connected = false;
+        log("the connection dropped, trying again");
+      }
+      if (status.type === "reconnect") {
+        connected = true;
+        log("connected again");
+      }
     }
   })();
 
@@ -227,18 +239,24 @@ export async function start(settings, log) {
     }
   }
 
-  /** Sends the result until the master confirms it. */
+  /** Sends the result until the master confirms it, and waits for a server that is away. */
   async function report(job, body) {
     // Masters before version 2 do not confirm.
     if (job.protocol < 2) {
       client.publish(subject("results"), body);
       return true;
     }
-    for (let attempt = 0; attempt < REPORT_ATTEMPTS; attempt++) {
-      try {
-        await client.request(subject("results"), body, { timeout: REPORT_WAIT });
-        return true;
-      } catch {}
+    for (let since = performance.now(); performance.now() - since < REPORT_TIME && !stopped; ) {
+      if (connected) {
+        try {
+          await client.request(subject("results"), body, { timeout: REPORT_WAIT });
+          return true;
+        } catch {}
+      } else {
+        since = performance.now();
+      }
+      // The master may still be connecting again.
+      await sleep(IDLE_WAIT);
     }
     return false;
   }
@@ -257,6 +275,8 @@ export async function start(settings, log) {
         if (answer.string() === "false") return "the master does not want it anymore";
         answered = performance.now();
       } catch {
+        // The master cannot hear this worker, and may still want the job.
+        if (!connected) answered = performance.now();
         // By now the master has given the job to another worker, or is gone.
         if (performance.now() - answered >= lease) return "the master does not answer";
       }

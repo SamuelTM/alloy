@@ -15,6 +15,7 @@ from conftest import (
     MASTER_ACCESS,
     PORT,
     WORKER,
+    Link,
     connect_when_ready,
     start_server,
     stop_server,
@@ -226,6 +227,31 @@ def test_job_survives_the_death_of_its_worker(start_worker, cluster, module, tmp
 
     start_worker()
     assert list(batch) == [b"recovered"]
+
+
+def test_jobs_go_on_while_the_server_is_away(start_worker, module, tmp_path):
+    link = Link(PORT)
+    access = Path(shutil.copytree(MASTER_ACCESS, tmp_path / "master"))
+    use_port(access, link.port)
+    start_worker(threads=2, port=link.port)
+    log = tmp_path / "log"
+    source = f"""
+import time
+
+def run(inputs):
+    data = open(inputs[0]).read()
+    with open({str(log)!r}, "a") as log:
+        print(data, file=log)
+    time.sleep(float(data))
+    return data.encode()
+"""
+    # One job ends while nobody can hear of it, and the other one later.
+    seconds = [b"3", b"10"]
+    batch = alloy.connect(access).map(module(source), seconds, lease_s=2, ram_mb=100)
+    wait_until(lambda: log.exists() and len(log.read_text().split()) == 2)
+    link.cut(seconds=6)
+    assert list(batch) == seconds
+    assert len(log.read_text().split()) == 2
 
 
 # Writes its process id, and leaves a mark if it runs until the end.

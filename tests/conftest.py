@@ -1,9 +1,11 @@
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -15,7 +17,7 @@ WORKER = ROOT / "target/debug/alloy-worker"
 SETUP = ROOT / "target/debug/alloy-setup"
 
 # The tests have their own cluster, so that real workers do not take their jobs.
-PORT = 14222
+PORT = int(os.environ.get("ALLOY_TEST_PORT", 14222))
 # Added to the port of a server, it gives the port for workers in a browser.
 WEB_SOCKET = 100
 FOLDER = Path(tempfile.mkdtemp(prefix="alloy-tests-")).resolve()
@@ -69,6 +71,51 @@ def connect_when_ready(access: Path) -> alloy.Cluster:
         except RuntimeError:
             time.sleep(0.2)
     return alloy.connect(access)
+
+
+class Link:
+    """Passes connections on to a port of the server, except while it is cut."""
+
+    def __init__(self, target: int):
+        self.target = target
+        self.is_cut = False
+        self.ends = []
+        self.listener = socket.create_server(("127.0.0.1", 0))
+        self.port = self.listener.getsockname()[1]
+        threading.Thread(target=self.listen, daemon=True).start()
+
+    def listen(self) -> None:
+        while True:
+            client, _ = self.listener.accept()
+            if self.is_cut:
+                client.close()
+                continue
+            server = socket.create_connection(("127.0.0.1", self.target))
+            self.ends += [client, server]
+            for ends in (client, server), (server, client):
+                threading.Thread(target=self.pass_on, args=ends, daemon=True).start()
+
+    def pass_on(self, source: socket.socket, target: socket.socket) -> None:
+        try:
+            while data := source.recv(65536):
+                target.sendall(data)
+        except OSError:
+            pass
+        self.close(target)
+
+    def close(self, end: socket.socket) -> None:
+        try:
+            end.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass  # The other side closed it first.
+
+    def cut(self, seconds: float) -> None:
+        """Nobody reaches the server for this long."""
+        self.is_cut = True
+        for end in self.ends:
+            self.close(end)
+        time.sleep(seconds)
+        self.is_cut = False
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -127,10 +174,12 @@ def start_worker(tmp_path):
         allow_install=False,
         priority=2,
         output=None,
+        port=PORT,
     ) -> subprocess.Popen:
         name = f"worker-{len(processes)}"
         path = tmp_path / name / "node-config.toml"
         shutil.copytree(WORKER_ACCESS, path.parent)
+        use_port(path.parent, port)
         path.write_text(
             CONFIG.format(
                 name=name,
